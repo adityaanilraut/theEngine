@@ -37,11 +37,15 @@ func (app *App) agentTools(scope toolScope, log func(string)) ([]*tools.Tool, *t
 		}
 		switch t.Name {
 		case "job_kill", "job_output":
-			if scope.child || scope.planning {
+			if scope.child || scope.planning || !app.interactive {
+				continue
+			}
+		case "list_dir":
+			if !app.interactive {
 				continue
 			}
 		case "bash":
-			if scope.child {
+			if scope.child || !app.interactive {
 				t = tools.ForegroundShell()
 			}
 		}
@@ -50,25 +54,27 @@ func (app *App) agentTools(scope toolScope, log func(string)) ([]*tools.Tool, *t
 
 	var todos *tools.TodoStore
 	if !scope.readonly {
-		if scope.child {
-			todos = tools.NewTodoStore()
-		} else {
-			if app.todos == nil {
-				app.todos = tools.NewTodoStore()
+		if app.interactive || app.enableTodos {
+			if scope.child {
+				todos = tools.NewTodoStore()
+			} else {
+				if app.todos == nil {
+					app.todos = tools.NewTodoStore()
+				}
+				todos = app.todos
 			}
-			todos = app.todos
-		}
-		if tool := todos.Tool(log); scope.includes(tool) && !app.perm.BlocksTool(tool) {
-			selected = append(selected, tool)
-		} else {
-			todos = nil
+			if tool := todos.Tool(log); scope.includes(tool) && !app.perm.BlocksTool(tool) {
+				selected = append(selected, tool)
+			} else {
+				todos = nil
+			}
 		}
 		if !scope.child {
 			add(app.taskTool(log))
-			if app.goal != nil {
+			if app.goal != nil && (app.interactive || app.goal.Snapshot().Status == "active") {
 				add(app.goalTools()...)
 			}
-			if app.sess != nil {
+			if app.sess != nil && app.interactive {
 				add(app.cronTools()...)
 			}
 		}

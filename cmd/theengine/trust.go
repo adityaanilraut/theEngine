@@ -26,6 +26,9 @@ func reviewProject(in io.Reader, out io.Writer, cwd string, project config.Confi
 	if project.Permission != "" {
 		fmt.Fprintf(out, "  Permission mode %q\n", project.Permission)
 	}
+	if project.LSP {
+		fmt.Fprintln(out, "  Enables local language server processes")
+	}
 	for _, path := range project.WorkspaceDirs {
 		fmt.Fprintf(out, "  Additional workspace %q\n", path)
 	}

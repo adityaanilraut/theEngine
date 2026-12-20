@@ -134,7 +134,7 @@ func TestToolPreviewLines(t *testing.T) {
 	}
 	failed := agent.ToolActivity{Name: "bash", State: agent.ToolFailed, Output: "e1\ne2\ne3\ne4"}
 	got = s.toolPreviewLines(failed, 60)
-	if len(got) != 4 || !strings.Contains(got[0], "e1") || !strings.Contains(got[3], "+1 more lines") {
+	if len(got) != 4 || !strings.Contains(got[2], "e4") || !strings.Contains(got[3], "1 line hidden") {
 		t.Fatalf("failed preview = %q", got)
 	}
 	edit := agent.ToolActivity{Name: "edit", State: agent.ToolDone, Diff: "- a\n+ b"}

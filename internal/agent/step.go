@@ -121,7 +121,7 @@ func (a *Agent) runStep(parent context.Context, tracker *turnTracker, pins *cont
 	if ctx.Err() != nil {
 		return StepResult{Err: context.Cause(ctx)}
 	}
-	if !*compactStopped && a.ContextWindow > 0 && len(a.Messages) >= 3 && a.Tokens() > a.inputBudget() {
+	if !*compactStopped && a.ContextWindow > 0 && len(a.Messages) >= 3 && a.Tokens() >= a.InputBudget() {
 		before := a.Tokens()
 		err := a.compact(ctx, pins, false)
 		switch {
@@ -178,10 +178,8 @@ func (a *Agent) runStep(parent context.Context, tracker *turnTracker, pins *cont
 	if usage.PromptTokens > 0 {
 		a.usage, a.usageAt = usage.PromptTokens+usage.CompletionTokens, len(a.Messages)
 	}
-	a.stats.Steps++
-	a.stats.PromptTokens += usage.PromptTokens
-	a.stats.CachedTokens += usage.CachedTokens()
-	a.stats.CompletionTokens += usage.CompletionTokens
+	a.recordUsage(usage)
+	a.updateSnapshot()
 	if a.Verbose {
 		a.log(formatStepLog(a.step, time.Since(start), usage, len(msg.ToolCalls), msg.FinishReason))
 	}
@@ -199,6 +197,7 @@ func (a *Agent) runStep(parent context.Context, tracker *turnTracker, pins *cont
 		}
 		state := tracker.snapshot()
 		a.effects = Effects{state.EditedFiles, state.UnknownEffects}
+		a.updateSnapshot()
 
 		r.Err = err
 	} else if msg.FinishReason == "length" {

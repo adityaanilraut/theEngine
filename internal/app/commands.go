@@ -5,8 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+
+	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/adityaanilraut/theEngine/internal/agent"
@@ -20,13 +24,19 @@ import (
 const helpNotes = `Prefix with !cmd to run shell and attach output, or !!cmd without attaching.
 Reference @path or @"path with spaces" in a prompt to attach a file.
 Type while running to steer mid-turn, or /queue <msg> to queue a follow-up.
+While running, /tokens, /status, /output, /help, /queue and /goal pause work directly.
 Type / for the command menu. ↑↓ select, Enter or Tab inserts, Esc closes.
-Alt+Enter or Ctrl+J inserts a newline. Tab completes @paths.
-Ctrl+O opens tool output. Ctrl+T inspects the latest thinking.
+Shift+Tab cycles mode. Alt+T cycles thinking effort.
+During approval, y allows once, n denies, a remembers until exit, f gives feedback and d shows full bash arguments.
+Ctrl+L clears the screen. Ctrl+R searches project history. Alt+Enter or Ctrl+J inserts a newline. Tab completes @paths or fuzzy file names.
+Ctrl+O opens tool output. In a result, / searches and n/N jump between matches. Ctrl+T inspects the latest thinking.
 In -plain mode, end a line with \ to continue it. Ctrl-C interrupts a running turn.
 In the TUI, Esc interrupts a running turn or denies an approval prompt.`
 
 var builtinCommands = []ui.Command{
+	{Name: "/checkpoints", Description: "List saved turn checkpoints"},
+	{Name: "/rewind", Arguments: "ID [files|chat|both]", Description: "Restore state before a turn"},
+	{Name: "/worktrees", Arguments: "[diff ID|apply ID|discard ID]", Description: "Review isolated agents"},
 	{Name: "/goal", Arguments: "[objective|new text|budget unit value|pause|resume|cancel|replace text|status]", Description: "Manage an autonomous goal"},
 	{Name: "/cron", Arguments: "[list|add EXPR prompt|once EXPR prompt|delete id]", Description: "Manage scheduled prompts"},
 	{Name: "/tasks", Arguments: "[id|stop id]", Description: "List, inspect or stop background work"},
@@ -34,17 +44,20 @@ var builtinCommands = []ui.Command{
 	{Name: "/plan", Arguments: "[on|off|show|approve|request]", Description: "Plan without editing, then approve or revise"},
 	{Name: "/diff", Arguments: "[path]", Description: "Preview latest native file changes"},
 	{Name: "/undo", Arguments: "[path]", Description: "Restore latest native file changes"},
+	{Name: "/copy", Arguments: "[last|diff|plan]", Description: "Copy last response, diff, or plan to clipboard"},
 	{Name: "/new", Description: "Start a new session"},
+	{Name: "/rename", Arguments: "<title>", Description: "Rename the current session"},
 	{Name: "/sessions", Description: "List sessions in this directory"},
 	{Name: "/resume", Arguments: "[id]", Description: "Find and resume a saved session"},
 	{Name: "/compact", Description: "Summarize older conversation to free context"},
 	{Name: "/model", Arguments: "[name]", Description: "Show or switch the model"},
-	{Name: "/thinking", Arguments: "[level]", Description: "Set reasoning effort"},
+	{Name: "/thinking", Arguments: "[default|none|low|medium|high|xhigh|max]", Description: "Set reasoning effort"},
 	{Name: "/output", Description: "Inspect recent tool output and diffs"},
 	{Name: "/tools", Description: "List available tools"},
 	{Name: "/skills", Description: "List available skills"},
 	{Name: "/prompts", Description: "List prompt templates"},
 	{Name: "/status", Description: "Show model, session and context usage"},
+	{Name: "/tokens", Description: "Show token usage, cache hit rate, cost and context bar"},
 	{Name: "/queue", Arguments: "<message>", Description: "Queue a follow-up during a run"},
 	{Name: "/help", Description: "Show commands and shortcuts"},
 	{Name: "/exit", Description: "Quit theEngine"},
@@ -52,21 +65,32 @@ var builtinCommands = []ui.Command{
 
 func (app *App) banner() string {
 	parts := []string{"theEngine " + app.version}
-	if app.sess.PlanMode {
-		parts = append(parts, "Plan")
+	// Plain mode has no persistent status line.
+	if app.workspace == nil {
+		if app.sess.PlanMode {
+			parts = append(parts, "Plan")
+		}
+		parts = append(parts, app.permissionLabel(), app.agent.Model, "thinking "+cmp.Or(app.agent.ReasoningEffort, "default"))
 	}
-	if label := app.permissionLabel(); label != "" {
-		parts = append(parts, label)
-	}
-	parts = append(parts, app.agent.Model)
 	if cwd, err := os.Getwd(); err == nil {
 		if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(cwd, home) {
 			cwd = "~" + strings.TrimPrefix(cwd, home)
 		}
 		parts = append(parts, cwd)
 	}
-	parts = append(parts, "session "+app.sess.ID, "/help for commands")
+	if app.workspace == nil {
+		parts = append(parts, "session "+app.sess.ID)
+	}
+	parts = append(parts, "/help")
 	return strings.Join(parts, " · ")
+}
+
+// ResumeID returns the current session only once it has been persisted.
+func (app *App) ResumeID() string {
+	if app.sess == nil || app.sess.Revision == 0 {
+		return ""
+	}
+	return app.sess.ID
 }
 
 // Interactive runs the read-eval loop until the user exits.
@@ -124,7 +148,7 @@ func (app *App) interactiveTurn(input string) {
 }
 
 func (app *App) showError(err error) {
-	if app.workspace != nil {
+	if app.interactive {
 		if _, joined := err.(interface{ Unwrap() []error }); !joined {
 			if summary, ok := llm.ErrorSummary(err); ok {
 				app.ui.Error(summary)
@@ -152,9 +176,23 @@ func (app *App) command(line string) bool {
 	arg = strings.TrimSpace(arg)
 	cwd, _ := os.Getwd()
 	switch cmd {
+	case "/checkpoints":
+		app.listCheckpoints()
+	case "/rewind":
+		if err := app.rewind(arg); err != nil {
+			u.Error(err.Error())
+		}
+	case "/worktrees":
+		if err := app.worktrees(arg); err != nil {
+			u.Error(err.Error())
+		}
 	case "/exit", "/quit":
 		return false
 	case "/help":
+		if view, ok := app.workspace.(interface{ ShowHelp(string) }); ok {
+			view.ShowHelp(helpNotes)
+			break
+		}
 		var help strings.Builder
 		help.WriteString("Commands\n")
 		for _, cmd := range builtinCommands {
@@ -192,10 +230,26 @@ func (app *App) command(line string) bool {
 		if undo && strings.HasPrefix(msg, "Restored") {
 			app.agent.Verification = agent.Unchecked
 			app.pendingContext = append(app.pendingContext, "User ran /undo "+arg+". Re-read affected files before editing.")
+			app.refreshGitStatus()
+			app.pushStatus()
 			if err := app.save(); err != nil {
 				u.Error(err.Error())
 			}
 		}
+	case "/copy":
+		app.copyCommand(arg)
+	case "/rename":
+		title := textutil.OneLine(arg, 120)
+		if title == "" {
+			u.Log(fmt.Sprintf("session title: %s (usage: /rename <title>)", app.sess.Title()))
+			break
+		}
+		app.sess.Summary = title
+		if err := app.save(); err != nil {
+			u.Error(err.Error())
+			break
+		}
+		u.Log("session renamed: " + title)
 	case "/new":
 		if err := app.Load(session.New(cwd, app.agent.Model)); err != nil {
 			u.Error(err.Error())
@@ -275,32 +329,9 @@ func (app *App) command(line string) bool {
 			}
 		}
 	case "/model":
-		if arg != "" {
-			app.agent.Model, app.cfg.Model = arg, arg
-			app.pushStatus()
-		}
-		u.Log("model: " + app.agent.Model)
+		app.modelCommand(arg)
 	case "/thinking":
-		switch arg {
-		case "":
-			level := app.agent.ReasoningEffort
-			if level == "" {
-				level = "default"
-			}
-			u.Log("thinking: " + level)
-		case "default":
-			app.agent.ReasoningEffort, app.cfg.ReasoningEffort = "", ""
-			u.Log("thinking: default")
-		case "off", "none":
-			app.agent.ReasoningEffort, app.cfg.ReasoningEffort = "none", "none"
-			u.Log("thinking: none")
-		case "low", "medium", "high":
-			app.agent.ReasoningEffort, app.cfg.ReasoningEffort = arg, arg
-			u.Log("thinking: " + arg)
-		default:
-			u.Error("usage: /thinking [default|off|low|medium|high]")
-		}
-		app.pushStatus()
+		app.thinkingCommand(arg)
 	case "/tools":
 		for _, t := range app.agent.Tools {
 			if app.perm.BlocksTool(t) {
@@ -330,22 +361,10 @@ func (app *App) command(line string) bool {
 				u.Log("/" + p.Name)
 			}
 		}
+	case "/tokens", "/token":
+		u.Log(app.formatTokensReport(false))
 	case "/status":
-		status := fmt.Sprintf("model %s · session %s · ~%d/%d tokens · permission %s",
-			app.agent.Model, app.sess.ID, app.agent.Tokens(), app.agent.ContextWindow, cmp.Or(app.permissionLabel(), app.perm.Mode))
-		if app.sess.PlanMode {
-			status += " · plan mode"
-		}
-		if g := app.goal.Snapshot(); g.Objective != "" {
-			status += fmt.Sprintf(" · goal %s (%d steps, %d tokens)", g.Status, g.Steps, g.Tokens)
-		}
-		if app.agent.ReasoningEffort != "" {
-			status += " · thinking " + app.agent.ReasoningEffort
-		}
-		if st := app.agent.Stats(); st.PromptTokens > 0 {
-			status += fmt.Sprintf(" · cache %d%% (%d/%d)", st.CachedTokens*100/st.PromptTokens, st.CachedTokens, st.PromptTokens)
-		}
-		u.Log(status)
+		u.Log(app.formatStatusSummary(false))
 	default:
 		name := strings.TrimPrefix(cmd, "/")
 		for _, p := range app.prompts {
@@ -375,4 +394,85 @@ func (app *App) replaySession() {
 		recent = append(recent, e)
 	}
 	app.workspace.Replay(app.sess.History, recent)
+}
+
+func (app *App) modelCommand(name string) {
+	if name == "" {
+		picker, ok := app.workspace.(ui.ChoicePicker)
+		if !ok {
+			app.ui.Log("model: " + app.agent.Model)
+			return
+		}
+		app.progress("Loading models")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		fetched, err := app.llm.ListModels(ctx)
+		cancel()
+		app.progress("")
+
+		names := []string{app.agent.Model, app.cfg.SubagentModel}
+		names = append(names, slices.Sorted(maps.Keys(app.cfg.Pricing))...)
+		names = append(names, fetched...)
+		seen := make(map[string]bool, len(names))
+		choices := make([]ui.Choice, 0, len(names))
+		for _, id := range names {
+			id = strings.TrimSpace(id)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			var details []string
+			if id == app.agent.Model {
+				details = append(details, "current")
+			}
+			if _, priced := lookupModelPrice(id, app.cfg.Pricing); priced {
+				details = append(details, "priced")
+			}
+			choices = append(choices, ui.Choice{ID: id, Title: id, Detail: strings.Join(details, " · ")})
+		}
+		if err != nil && len(choices) <= 1 {
+			app.ui.Log("model: " + app.agent.Model + " (could not list models: " + err.Error() + ")")
+			return
+		}
+		name, ok = picker.PickChoice("Select model", choices)
+		if !ok {
+			return
+		}
+	}
+	app.agent.Model, app.cfg.Model = name, name
+	app.pushStatus()
+	app.ui.Log("model: " + name)
+}
+
+func (app *App) thinkingCommand(arg string) {
+	level := strings.ToLower(arg)
+	if level == "" {
+		current := cmp.Or(app.agent.ReasoningEffort, "default")
+		picker, ok := app.workspace.(ui.ChoicePicker)
+		if !ok {
+			app.ui.Log("thinking: " + current)
+			return
+		}
+		choices := make([]ui.Choice, 0, len(thinkingOptions))
+		for _, opt := range thinkingOptions {
+			detail := opt.desc
+			if opt.id == current {
+				detail = "current · " + detail
+			}
+			choices = append(choices, ui.Choice{ID: opt.id, Title: opt.id, Detail: detail})
+		}
+		level, ok = picker.PickChoice("Thinking effort", choices)
+		if !ok {
+			return
+		}
+	}
+	if level == "off" {
+		level = "none"
+	}
+	for _, opt := range thinkingOptions {
+		if opt.id == level {
+			app.setThinking(level)
+			return
+		}
+	}
+	app.ui.Error("usage: /thinking [default|none|low|medium|high|xhigh|max]")
 }

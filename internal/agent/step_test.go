@@ -230,3 +230,58 @@ func TestBoundedReadersAndWritableBarrier(t *testing.T) {
 		t.Fatalf("unexpected dispatch finished=%d err=%v", finished.Load(), err)
 	}
 }
+
+func TestDuplicateReadsRespectWriteBarrier(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("state", []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{Tools: tools.Native()}
+	read := llm.FunctionCall{Name: "read", Arguments: `{"path":"state"}`}
+	write := llm.FunctionCall{Name: "write", Arguments: `{"path":"state","content":"new"}`}
+	calls := []llm.ToolCall{{ID: "a", Function: read}, {ID: "b", Function: read}, {ID: "c", Function: write}, {ID: "d", Function: read}}
+	msgs, _, err := a.runTools(t.Context(), calls, false, newTurnTracker(1))
+	if err != nil || len(msgs) != 4 || !strings.Contains(msgs[0].Content, "old") || msgs[1].ToolCallID != "b" || !strings.Contains(msgs[1].Content, "Duplicate") || !strings.Contains(msgs[3].Content, "new") {
+		t.Fatalf("%+v: %v", msgs, err)
+	}
+}
+
+func TestModelUsageSnapshots(t *testing.T) {
+	a := &Agent{Model: "first"}
+	a.recordUsage(llm.Usage{PromptTokens: 40})
+	before := a.Stats()
+	a.Model = "second"
+	a.recordUsage(llm.Usage{PromptTokens: 80})
+	a.recordUsage(llm.Usage{PromptTokens: 100, Cost: 2})
+	after := a.Stats()
+	if len(before.Unpriced) != 1 || after.Unpriced["first"].Input != 40 || after.Unpriced["second"].Input != 80 || after.Cost != 2 {
+		t.Fatalf("before=%+v after=%+v", before, after)
+	}
+}
+
+func TestAutoCompactThreshold(t *testing.T) {
+	for _, tokens := range []int{284999, 285000} {
+		var compacted atomic.Bool
+		client := llmtest.Server(t, func(n int, req llm.ChatRequest) string {
+			if req.Messages[0].Content == compactPrompt {
+				compacted.Store(true)
+				return llmtest.SSE(llmtest.TextDelta("summary"))
+			}
+			return llmtest.SSE(llmtest.TextDelta("done"))
+		})
+		prompt := llm.Message{Role: "user", Content: "go"}
+		history := []llm.Message{
+			{Role: "system", Content: "sys"},
+			{Role: "user", Content: "old question"},
+			{Role: "assistant", Content: "old answer"},
+		}
+		a := &Agent{LLM: client, ContextWindow: 300000, Messages: history,
+			usage: tokens - estimate([]llm.Message{prompt}), usageAt: len(history)}
+		if _, err := a.Run(context.Background(), prompt.Content); err != nil {
+			t.Fatal(err)
+		}
+		if compacted.Load() != (tokens >= 285000) {
+			t.Errorf("at %d tokens, compacted = %v", tokens, compacted.Load())
+		}
+	}
+}

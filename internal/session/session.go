@@ -21,6 +21,18 @@ import (
 	"github.com/adityaanilraut/theEngine/internal/tools"
 )
 
+// Usage holds cumulative API token and cost statistics persisted with a session.
+type Usage struct {
+	Unpriced         map[string]llm.TokenCounts `json:"unpriced,omitempty"`
+	Steps            int                        `json:"steps,omitempty"`
+	PromptTokens     int                        `json:"prompt_tokens,omitempty"`
+	CachedTokens     int                        `json:"cached_tokens,omitempty"`
+	CompletionTokens int                        `json:"completion_tokens,omitempty"`
+	ReasoningTokens  int                        `json:"reasoning_tokens,omitempty"`
+	Cost             float64                    `json:"cost,omitempty"`
+	HasCost          bool                       `json:"has_cost,omitempty"`
+}
+
 // Session is a persisted conversation, stored as JSON in ~/.theengine/sessions.
 // Metadata fields are declared before Messages so List can stream only the
 // header without reading multi-megabyte transcripts.
@@ -32,9 +44,11 @@ type Session struct {
 	Updated      time.Time            `json:"updated"`
 	Summary      string               `json:"title,omitempty"`
 	Revision     uint64               `json:"revision,omitempty"`
+	WorktreeBase string               `json:"worktree_base,omitempty"`
 	ParentID     string               `json:"parent_id,omitempty"`
 	Profile      string               `json:"profile,omitempty"`
 	Restricted   bool                 `json:"restricted,omitempty"`
+	Usage        Usage                `json:"usage,omitzero"`
 	Messages     []llm.Message        `json:"messages"`
 	Todos        []tools.TodoItem     `json:"todos,omitempty"`
 	History      []llm.Message        `json:"history,omitempty"`
@@ -259,6 +273,8 @@ func loadMeta(id string) (*Session, error) {
 			err = dec.Decode(&s.Revision)
 		case "profile":
 			err = dec.Decode(&s.Profile)
+		case "worktree_base":
+			err = dec.Decode(&s.WorktreeBase)
 		case "parent_id":
 			err = dec.Decode(&s.ParentID)
 		case "title":

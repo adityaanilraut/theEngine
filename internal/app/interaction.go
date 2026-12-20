@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -121,7 +122,9 @@ func (app *App) question(ctx context.Context, text string) (string, error) {
 // A batch has already been prepared, so newly approved tools are first
 // callable on the next model step.
 func (app *App) setPlanning(enabled bool) {
+	app.mu.Lock()
 	app.sess.PlanMode = enabled
+	app.mu.Unlock()
 	if monitor, ok := app.workspace.(ui.AgentMonitor); ok {
 		monitor.AgentMode(false, !enabled && app.perm.Mode != permissions.ReadOnly)
 	}
@@ -137,6 +140,109 @@ func (app *App) refreshAgent() {
 	a.GoalOwner = !readonly
 	a.Messages[0].Content = app.systemPrompt(false, readonly)
 	app.pushStatus()
+}
+
+func (app *App) busy() bool {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	return app.cancel != nil
+}
+
+// TogglePlan switches plan mode on or off when no turn is running.
+func (app *App) TogglePlan() {
+	if app.busy() {
+		app.ui.Log("Cannot toggle plan mode while a turn is running (press Esc to stop)")
+		return
+	}
+	if app.sess == nil {
+		return
+	}
+	if app.sess.PlanMode {
+		app.planCommand("off")
+	} else {
+		app.planCommand("on")
+	}
+}
+
+// CycleMode handles Shift+Tab: by default it cycles Ask -> Plan -> Auto-approve
+// -> Ask (never unlocking writes if started in Read-only mode). When
+// config.ShiftTabMode is "plan", it only toggles plan mode on and off.
+func (app *App) CycleMode() {
+	if app.cfg.ShiftTabMode == "plan" {
+		app.TogglePlan()
+		return
+	}
+	if app.busy() {
+		app.ui.Log("Cannot switch mode while a turn is running (press Esc to stop)")
+		return
+	}
+	if app.sess == nil {
+		return
+	}
+	switch {
+	case app.perm.Mode == permissions.ReadOnly:
+		next := !app.sess.PlanMode
+		if next {
+			app.sess.Plan = ""
+		}
+		app.setPlanning(next)
+		if next {
+			app.ui.Log("Mode: Plan (read-only)")
+		} else {
+			app.ui.Log("Mode: Read-only")
+		}
+	case app.sess.PlanMode:
+		app.perm.Mode = permissions.Allow
+		app.setPlanning(false)
+		app.ui.Log("Mode: Auto-approve")
+	case app.perm.Mode == permissions.Allow:
+		app.perm.Mode = permissions.Ask
+		app.setPlanning(false)
+		app.ui.Log("Mode: Ask approval")
+	default:
+		app.sess.Plan = ""
+		app.setPlanning(true)
+		app.ui.Log("Mode: Plan")
+	}
+	if err := app.save(); err != nil {
+		app.ui.Error(err.Error())
+	}
+}
+
+// The picker and Alt+T share the same levels and cycle order.
+var thinkingOptions = []struct{ id, desc string }{
+	{"default", "provider default"},
+	{"low", "fast, light reasoning"},
+	{"medium", "balanced reasoning"},
+	{"high", "deep reasoning"},
+	{"xhigh", "extra-high reasoning"},
+	{"max", "maximum reasoning"},
+	{"none", "disable extended reasoning"},
+}
+
+func (app *App) setThinking(label string) {
+	level := label
+	if level == "default" {
+		level = ""
+	}
+	app.agent.ReasoningEffort, app.cfg.ReasoningEffort = level, level
+	app.pushStatus()
+	app.ui.Log("thinking: " + label)
+}
+
+func (app *App) CycleThinking() {
+	if app.agent == nil || app.busy() {
+		return
+	}
+	current := cmp.Or(app.agent.ReasoningEffort, "default")
+	next := 0
+	for i, opt := range thinkingOptions {
+		if opt.id == current {
+			next = (i + 1) % len(thinkingOptions)
+			break
+		}
+	}
+	app.setThinking(thinkingOptions[next].id)
 }
 
 func (app *App) planCommand(arg string) {

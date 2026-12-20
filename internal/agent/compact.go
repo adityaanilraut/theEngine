@@ -22,9 +22,11 @@ Use these exact sections:
 ### In Progress
 ### Blocked
 ## Key Decisions
+## Modified Files & Verification
+## Unresolved Errors
 ## Critical Context
 ## Next Steps
-Be concise, but keep every exact file path, symbol, command, error, and fact needed to continue.`
+State the current objective and latest correction first. Separate passing checks from failures and pending checks. Omit superseded errors. Be concise, but keep every exact file path, symbol, command, error, and fact needed to continue.`
 
 var errNothingToCompact = errors.New("nothing to compact outside the current prompt and recent context")
 
@@ -48,12 +50,13 @@ func toolTokens(defs []llm.ToolDef) int {
 	return (len(schema) + 3) / 4
 }
 
-func (a *Agent) inputBudget() int {
+// InputBudget returns the token count at which automatic compaction triggers.
+func (a *Agent) InputBudget() int {
 	reserve := a.MaxTokens
 	if reserve <= 0 {
 		reserve = min(2048, a.ContextWindow/10)
 	}
-	return min(a.ContextWindow*8/10, max(1, a.ContextWindow-reserve))
+	return min(a.ContextWindow*95/100, max(1, a.ContextWindow-reserve))
 }
 
 func estimate(msgs []llm.Message) int {
@@ -163,12 +166,15 @@ func (a *Agent) compact(ctx context.Context, pins *contextPins, overflow bool) e
 	}}
 	a.emit(Event{Kind: CompactionStart})
 	defer a.emit(Event{Kind: CompactionEnd})
-	summary, _, err := a.chat(ctx, req, nil, nil)
+	summary, usage, err := a.chat(ctx, req, nil, nil)
 	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if usage.PromptTokens > 0 || usage.CompletionTokens > 0 || usage.Cost > 0 {
+		a.recordUsage(usage)
 	}
 	if summary.FinishReason == "length" || len(summary.ToolCalls) > 0 || strings.TrimSpace(summary.Content) == "" {
 		return errors.New("provider did not return a complete context summary")
@@ -214,6 +220,7 @@ func (a *Agent) compact(ctx context.Context, pins *contextPins, overflow bool) e
 	pins.at = at
 	a.Messages = append([]llm.Message{a.Messages[0], first}, suffix...)
 	a.usage, a.usageAt = 0, 0
+	a.updateSnapshot()
 	a.log(fmt.Sprintf("context compacted: summarized %d messages", summarized))
 	return nil
 }

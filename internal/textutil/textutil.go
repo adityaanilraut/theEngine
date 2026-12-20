@@ -53,3 +53,24 @@ func FormatTokens(n int) string {
 		return fmt.Sprintf("%dM", (n+500000)/1000000)
 	}
 }
+
+// FormatUSD keeps extra precision for costs below one cent.
+func FormatUSD(v float64) string {
+	if v > 0 && v < 0.01 {
+		return fmt.Sprintf("$%.4f", v)
+	}
+	return fmt.Sprintf("$%.2f", v)
+}
+
+// ContextBar returns separate segments so terminal clients can color them.
+func ContextBar(tokens, size, width int) (string, string) {
+	if size <= 0 || width <= 0 {
+		return "", ""
+	}
+	pct := min(100, max(0, tokens*100/size))
+	filled := (pct*width + 50) / 100
+	if tokens > 0 {
+		filled = max(1, filled)
+	}
+	return strings.Repeat("█", filled), strings.Repeat("░", width-filled)
+}

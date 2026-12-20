@@ -22,6 +22,33 @@ type Request struct {
 	Arguments json.RawMessage
 }
 
+// ApprovalScope mirrors the key used by Authorize for session approvals.
+func (r Request) ApprovalScope() string {
+	if r.Tool == "bash" {
+		return "this exact command and arguments"
+	}
+	return "all " + r.Tool + " calls"
+}
+
+// CommandPreview shows the shell text without JSON escapes. Keep all other
+// options visible, including cwd and background execution.
+func (r Request) CommandPreview() string {
+	if r.Tool != "bash" {
+		return ""
+	}
+	var args map[string]json.RawMessage
+	var command string
+	if json.Unmarshal(r.Arguments, &args) != nil || json.Unmarshal(args["command"], &command) != nil || command == "" {
+		return ""
+	}
+	delete(args, "command")
+	if len(args) > 0 {
+		options, _ := json.Marshal(args)
+		command += "\n" + string(options)
+	}
+	return "$ " + command
+}
+
 // Details keeps every argument visible, including whitespace within strings.
 func (r Request) Details() string {
 	var pretty bytes.Buffer
@@ -76,7 +103,11 @@ func (p *Permissions) Authorize(ctx context.Context, call *tools.PreparedCall, r
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if p.always[t.Name] {
+	key := t.Name
+	if t.Name == "bash" {
+		key += "\x00" + string(call.Args)
+	}
+	if p.always[key] {
 		return nil
 	}
 	if p.Ask == nil {
@@ -93,7 +124,7 @@ func (p *Permissions) Authorize(ctx context.Context, call *tools.PreparedCall, r
 		if p.always == nil {
 			p.always = map[string]bool{}
 		}
-		p.always[t.Name] = true
+		p.always[key] = true
 		return nil
 	case "", "n", "no":
 		return errors.New("permission denied by user")

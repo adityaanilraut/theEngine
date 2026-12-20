@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/adityaanilraut/theEngine/internal/llm"
+	"github.com/adityaanilraut/theEngine/internal/protect"
 	"github.com/adityaanilraut/theEngine/internal/textutil"
 	"github.com/adityaanilraut/theEngine/internal/tools"
 )
@@ -36,6 +37,11 @@ func expandAtFiles(input string, log func(string), scopes ...*tools.Workspace) (
 			continue
 		}
 		label := path
+		skip := func(reason string) {
+			if log != nil {
+				log("Skipped @" + label + ": " + reason)
+			}
+		}
 		if len(scopes) > 0 && scopes[0] != nil {
 			checked, err := scopes[0].Resolve(path)
 			if err != nil {
@@ -51,13 +57,16 @@ func expandAtFiles(input string, log func(string), scopes ...*tools.Workspace) (
 		}
 		fi, err := os.Stat(path)
 		if err != nil {
+			skip(err.Error())
 			continue
 		}
 		if fi.Size() > tools.MaxImageBytes {
+			skip("file exceeds attachment size limit")
 			continue
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
+			skip(err.Error())
 			continue
 		}
 		probe := data
@@ -66,6 +75,7 @@ func expandAtFiles(input string, log func(string), scopes ...*tools.Workspace) (
 		}
 		if mimeType, ok := tools.DetectImageMIME(probe); ok {
 			if len(images) >= maxAtImages {
+				skip("image limit reached")
 				continue
 			}
 			seen[path] = true
@@ -79,9 +89,11 @@ func expandAtFiles(input string, log func(string), scopes ...*tools.Workspace) (
 			continue
 		}
 		if total >= maxAtTotalBytes {
+			skip("text attachment budget exhausted")
 			continue
 		}
 		if tools.IsBinary(probe) {
+			skip("unsupported binary format")
 			continue
 		}
 		limit := min(maxAtFileBytes, maxAtTotalBytes-total)
@@ -92,12 +104,15 @@ func expandAtFiles(input string, log func(string), scopes ...*tools.Workspace) (
 		}
 		total += len(data)
 		seen[path] = true
-		body := string(data)
+		body := protect.Redact(string(data))
 		if truncated {
 			body += "\n... [truncated]"
 		}
 		blocks = append(blocks, fmt.Sprintf("<file path=%q>\n%s\n</file>", label, body))
 		if log != nil {
+			if truncated {
+				label += " (truncated)"
+			}
 			log("▸ attached @" + label)
 		}
 	}

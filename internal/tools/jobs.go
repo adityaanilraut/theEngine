@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/adityaanilraut/theEngine/internal/protect"
 )
 
 const jobOutputPageSize = MaxOutput - 500
@@ -56,6 +58,10 @@ func (js *Jobs) start(turnCtx context.Context, command, dir string, timeout time
 	j := &job{cmd: command, started: time.Now(), done: make(chan struct{}), cancel: cancel}
 	c := shellCommand(ctx, command)
 	c.Dir = dir
+	if err := protect.From(turnCtx).Wrap(c); err != nil {
+		cancel()
+		return "", err
+	}
 	c.Stdout, c.Stderr = &j.out, &j.out
 	if err := turnCtx.Err(); err != nil {
 		cancel()
@@ -205,7 +211,8 @@ func (js *Jobs) Inspect(ctx context.Context, id int, stop bool) (string, error) 
 	if stop {
 		return js.kill(ctx, id)
 	}
-	return js.output(ctx, jobOutputInput{ID: id})
+	out, err := js.output(ctx, jobOutputInput{ID: id})
+	return protect.Redact(out), err
 }
 
 func (js *Jobs) waitAny(ctx context.Context, timeout time.Duration) error {

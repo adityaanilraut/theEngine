@@ -35,7 +35,7 @@ type Tool struct {
 	LegacyName  string // accepted for existing sessions and permission rules
 	Description string
 	Params      any    // JSON Schema of the arguments object
-	MainArgKey  string // argument key checked by permissions and shown in logs; empty falls back to MainArg heuristic
+	MainArgKey  string // argument key checked by permissions and shown in logs; empty uses the default key order
 	ReadOnly    bool   // permission policy, separate from scheduling (see Prepare)
 	Run         func(ctx context.Context, args json.RawMessage) (string, error)
 	// Only per-agent copies of MCP tools can be deferred.
@@ -83,18 +83,8 @@ func Param(typ, desc string) map[string]any {
 	return map[string]any{"type": typ, "description": desc}
 }
 
-// MainArg returns the argument value used for permission rules and activity
-// logs. When MainArgKey is "-", it returns "" (for tools that log their own
-// structured output). When MainArgKey is set, only that key is inspected so
-// unrelated fields cannot spoof rules or prompts.
-func (t *Tool) MainArg(args json.RawMessage) string {
-	var m map[string]any
-	if json.Unmarshal(args, &m) != nil {
-		return string(args)
-	}
-	return t.target(m, args)
-}
-
+// Only inspect the declared key so unrelated arguments cannot spoof
+// permission rules or prompts. A dash suppresses the target entirely.
 func (t *Tool) target(m map[string]any, raw json.RawMessage) string {
 	if t != nil && t.MainArgKey != "" {
 		if t.MainArgKey == "-" {
@@ -105,8 +95,6 @@ func (t *Tool) target(m map[string]any, raw json.RawMessage) string {
 			return v
 		case json.Number:
 			return "#" + v.String()
-		case float64:
-			return fmt.Sprintf("#%.0f", v)
 		case nil:
 			return ""
 		}

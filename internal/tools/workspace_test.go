@@ -183,3 +183,71 @@ func TestBackgroundCancellation(t *testing.T) {
 		t.Fatal("job leaked into new session")
 	}
 }
+
+func TestReadVersionsAndCompleteDiff(t *testing.T) {
+	t.Chdir(t.TempDir())
+	w, err := tools.OpenWorkspace(filepath.Join(t.TempDir(), "undo.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.FullDiff(); err == nil {
+		t.Fatal("empty clipboard diff should fail")
+	}
+	var versions tools.ReadVersions
+	prepare := func(name, args string) *tools.PreparedCall {
+		p := prepareNative(t, name, args)
+		p.Versions = &versions
+		if err := w.Bind(p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	read := func() {
+		if _, err := prepare("read", `{"path":"a"}`).Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile("a", []byte("first\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	read()
+	if err := os.WriteFile("a", []byte("external edit\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]string{"path": "a", "content": strings.Repeat("line\n", 120) + "last\n"})
+	if err := prepare("write", string(args)).Stage("run"); err == nil || !strings.Contains(err.Error(), "changed since") {
+		t.Fatalf("stale write: %v", err)
+	}
+	read()
+	p := prepare("write", string(args))
+	if err := p.Stage("run"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	full, err := w.FullDiff()
+	if err != nil || !strings.Contains(full, "+ last") || strings.Contains(p.Preview, "+ last") {
+		t.Fatalf("full=%q preview=%q err=%v", full, p.Preview, err)
+	}
+	if files, add, del := w.ChangeStats("run"); files != 1 || add != 121 || del != 1 {
+		t.Fatalf("+%d -%d", add, del)
+	}
+}
+
+func TestProtectedPaths(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	if err := os.WriteFile(".theengineignore", []byte("private/\n*.hidden\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := tools.OpenWorkspace(filepath.Join(t.TempDir(), "history"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".env", ".env.local", "id_rsa", "auth.pem", "private/file", "nested/test.hidden"} {
+		if _, err = w.Resolve(name); err == nil {
+			t.Errorf("allowed %s", name)
+		}
+	}
+}

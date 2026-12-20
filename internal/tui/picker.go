@@ -21,7 +21,9 @@ type pickerItem struct {
 type picker struct {
 	title    string
 	items    []pickerItem
-	reply    chan string // present for the session picker
+	reply    chan string // present for session/choice pickers
+	onSelect func(string)
+	emptyMsg string
 	query    editor
 	selected int
 	offset   int
@@ -50,13 +52,37 @@ func (p *picker) results() []pickerItem {
 }
 
 func (m *model) openTools() {
-	p := &picker{title: "Tool output"}
+	p := &picker{title: "Tool output", emptyMsg: "No tool results yet"}
 	for _, entry := range slices.Backward(m.toolHistory) {
 		meta := string(entry.State)
 		if entry.Duration > 0 {
 			meta += fmt.Sprintf(" · %.2fs", entry.Duration.Seconds())
 		}
 		p.items = append(p.items, pickerItem{id: strconv.FormatUint(entry.ID, 10), title: toolTitle(entry), detail: meta, tool: &entry})
+	}
+	m.picker = p
+}
+
+func (m *model) openHistory() {
+	p := &picker{
+		title:    "History search",
+		emptyMsg: "No prompt history yet",
+		onSelect: func(val string) {
+			m.ed.set(val)
+			m.ed.hIdx, m.ed.draft = len(m.ed.history), ""
+			m.matches = completion{}
+		},
+	}
+	seen := make(map[string]bool, len(m.ed.history))
+	for _, entry := range slices.Backward(m.ed.history) {
+		if seen[entry] || strings.TrimSpace(entry) == "" {
+			continue
+		}
+		seen[entry] = true
+		p.items = append(p.items, pickerItem{
+			id:    entry,
+			title: textutil.OneLine(entry, 200),
+		})
 	}
 	m.picker = p
 }
@@ -91,6 +117,10 @@ func (m *model) pickerKey(msg tea.KeyPressMsg) {
 		if p.reply != nil {
 			p.reply <- item.id
 			m.picker = nil
+		} else if p.onSelect != nil {
+			cb := p.onSelect
+			m.picker = nil
+			cb(item.id)
 		} else if item.tool != nil {
 			m.details = &detailPage{title: "Tool output", text: toolDetails(*item.tool), diff: item.tool.Diff != ""}
 		}
@@ -103,13 +133,17 @@ func (m *model) pickerKey(msg tea.KeyPressMsg) {
 	}
 }
 
+func (p *picker) stacked(width int) bool {
+	return width < 72 && slices.ContainsFunc(p.items, func(i pickerItem) bool { return i.detail != "" })
+}
+
 func (m *model) pickerPageSize() int {
 	chrome := 3
 	if m.h() >= 6 {
 		chrome = 4
 	}
 	rows := max(1, m.h()-chrome)
-	if m.w() < 72 {
+	if m.picker.stacked(m.w()) {
 		rows /= 2
 	}
 	return max(1, min(9, rows))
@@ -160,12 +194,16 @@ func (m *model) pickerView() tea.View {
 	if len(items) == 0 {
 		empty := "No matches"
 		if len(p.items) == 0 {
-			empty = "No tool results yet"
+			empty = p.emptyMsg
+			if empty == "" {
+				empty = "No items"
+			}
 		}
 		rows = append(rows, m.st.paint(sgrMuted, truncate(empty, width)))
 	} else {
 		p.offset = clampScroll(p.offset, p.selected, pageSize, len(items))
 		end := min(len(items), p.offset+pageSize)
+		stacked := p.stacked(width)
 		for i, item := range items[p.offset:end] {
 			selected := p.offset+i == p.selected
 			marker := "  "
@@ -174,7 +212,7 @@ func (m *model) pickerView() tea.View {
 			}
 			title := textutil.OneLine(terminalText(item.title), 250)
 			detail := textutil.OneLine(terminalText(item.detail), 250)
-			if width < 72 {
+			if stacked {
 				tLine := truncate(marker+title, width)
 				dLine := truncate("    "+detail, width)
 				if m.st.color && selected {
@@ -224,11 +262,42 @@ type detailPage struct {
 	diff        bool
 	markdown    bool
 	offset      int
+	find        *editor
+	editing     bool
+	hit         int
+	jump        bool
 }
 
 func (m *model) detailKey(msg tea.KeyPressMsg) {
+	d := m.details
+	if d.editing {
+		switch msg.String() {
+		case "esc", "ctrl+c":
+			d.find, d.editing = nil, false
+		case "enter":
+			d.editing = false
+			if d.find.empty() {
+				d.find = nil
+			}
+		default:
+			d.find.editKey(msg)
+			d.hit, d.jump = 0, true
+		}
+		return
+	}
 	half := max(1, (m.h()-2)/2)
 	switch msg.String() {
+	case "/":
+		d.find, d.editing, d.hit, d.jump = &editor{}, true, 0, true
+	case "n", "N":
+		if d.find != nil {
+			if msg.String() == "n" {
+				d.hit++
+			} else {
+				d.hit--
+			}
+			d.jump = true
+		}
 	case "esc", "ctrl+c", "q":
 		m.details = nil
 	case "up", "k":
@@ -253,12 +322,42 @@ func (m *model) detailKey(msg tea.KeyPressMsg) {
 func (m *model) detailView() tea.View {
 	d := m.details
 	width, height := m.w(), m.h()
-	var lines []string
+	wrapLine := wrapWords
 	if d.diff {
-		lines = wrap(d.text, width)
-	} else {
-		lines = wrapWords(d.text, width)
+		wrapLine = wrap
 	}
+	var lines []string
+	var hits []int
+	query := ""
+	if d.find != nil {
+		query = strings.ToLower(d.find.value())
+	}
+	if query == "" {
+		lines = wrapLine(d.text, width)
+	} else {
+		// Search source lines before wrapping so matches can span display rows.
+		for raw := range strings.SplitSeq(d.text, "\n") {
+			rows := wrapLine(raw, width)
+			lower := strings.ToLower(raw)
+			if idx := strings.Index(lower, query); idx >= 0 {
+				row := min(len(rows)-1, len(wrapLine(lower[:idx+len(query)], width))-1)
+				hits = append(hits, len(lines)+row)
+			}
+			lines = append(lines, rows...)
+		}
+	}
+	current := -1
+	if len(hits) > 0 {
+		d.hit = ((d.hit % len(hits)) + len(hits)) % len(hits)
+		current = hits[d.hit]
+		if d.jump {
+			d.offset = current
+			if height >= 6 {
+				d.offset--
+			}
+		}
+	}
+	d.jump = false
 	framed := height >= 5
 	chrome := 2
 	if framed {
@@ -281,7 +380,7 @@ func (m *model) detailView() tea.View {
 		}
 	}
 	var md mdState
-	for _, line := range lines[d.offset:last] {
+	for i, line := range lines[d.offset:last] {
 		if d.markdown {
 			trimmed := strings.TrimLeft(line, " ")
 			if md.fence == "" && (strings.HasPrefix(trimmed, "+ ") || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "@@")) {
@@ -302,32 +401,48 @@ func (m *model) detailView() tea.View {
 				line = m.st.paintDiffLine(line)
 			}
 		}
+		if d.offset+i == current {
+			line = m.st.paint(sgrInverse, line)
+		}
 		rows = append(rows, line)
 	}
 	if framed && len(rows) < height-1 {
 		rows = append(rows, m.st.rule(width, sgrBorder))
 	}
+	var cursor *tea.Cursor
 	if len(rows) < height {
-		if m.st.color {
-			rows = append(rows, m.st.keyHints(width, "",
-				[2]string{"↑↓/jk", "scroll"},
-				[2]string{"g/G", "top/end"},
-				[2]string{"q/Esc", "back"},
-			))
+		if d.find != nil {
+			prefix := "/"
+			if query != "" {
+				if len(hits) == 0 {
+					prefix = "No matches  /"
+				} else {
+					prefix = fmt.Sprintf("%d/%d  /", d.hit+1, len(hits))
+				}
+			}
+			if !d.editing {
+				prefix = "n/N next/prev · " + prefix
+			}
+			if textWidth(prefix) >= width {
+				prefix = "/"
+			}
+			field, x, _, _, _ := d.find.render(min(textWidth(prefix), width-1), width, 1)
+			if d.editing {
+				cursor = tea.NewCursor(x, len(rows))
+			}
+			rows = append(rows, truncate(prefix+field[0], width))
 		} else {
-			rows = append(rows, m.st.keyHints(width,
-				fmt.Sprintf("%d–%d/%d (%d%%)", d.offset+1, last, len(lines), pct),
-				[2]string{"↑↓/jk", "scroll"},
-				[2]string{"q/Esc", "back"},
-			))
+			rows = append(rows, m.st.keyHints(width, "", [2]string{"/", "find"}, [2]string{"q/Esc", "back"}, [2]string{"↑↓/jk", "scroll"}, [2]string{"g/G", "top/end"}))
 		}
 	}
-	return tea.NewView(strings.Join(rows, "\n"))
+	v := tea.NewView(strings.Join(rows, "\n"))
+	v.Cursor = cursor
+	return v
 }
 
 func (m *model) updateTool(entry agent.ToolActivity) {
 	if entry.State == agent.ToolRunning {
-		if entry.Name != "" {
+		if _, exists := m.activeTools[entry.ID]; !exists && entry.Name != "" {
 			if m.activeTools == nil {
 				m.activeTools = make(map[uint64]activeTool)
 			}
@@ -345,8 +460,32 @@ func (m *model) updateTool(entry agent.ToolActivity) {
 		return
 	}
 	delete(m.activeTools, entry.ID)
+	m.failed = entry.State == agent.ToolFailed || entry.State == agent.ToolDenied
+	if entry.State == agent.ToolDone && entry.Diff != "" {
+		m.changed = true
+	}
 	m.toolHistory = append(m.toolHistory, entry)
 	if len(m.toolHistory) > recentToolLimit {
 		m.toolHistory = m.toolHistory[1:]
 	}
+}
+
+type helpMsg string
+
+func (a *Adapter) ShowHelp(notes string) { a.send(helpMsg(notes)) }
+
+func (m *model) openHelp(notes string) {
+	p := &picker{title: "Help · filter commands and shortcuts", onSelect: func(id string) {
+		if id == "shortcuts" {
+			m.details = &detailPage{title: "Shortcuts", text: notes}
+			return
+		}
+		m.ed.set(id + " ")
+		m.refreshCompletions()
+	}}
+	p.items = append(p.items, pickerItem{id: "shortcuts", title: "Keyboard shortcuts", detail: "Editing, history, steering and approvals"})
+	for _, cmd := range m.commands {
+		p.items = append(p.items, pickerItem{id: cmd.Name, title: strings.TrimSpace(cmd.Name + " " + cmd.Arguments), detail: cmd.Description})
+	}
+	m.picker = p
 }

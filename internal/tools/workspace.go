@@ -6,25 +6,35 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/adityaanilraut/theEngine/internal/protect"
 )
 
 // Workspace belongs to one session. The history file is separate from the
 // model transcript, so compaction cannot discard an undo point.
 type Workspace struct {
-	roots   []string
-	history string
-	mu      sync.Mutex
-	changes []Change
+	isolated bool
+	roots    []string
+	history  string
+	mu       sync.Mutex
+	changes  []Change
 }
 
 func OpenWorkspace(history string, extra ...string) (*Workspace, error) {
-	w := &Workspace{history: history}
-	for _, dir := range append([]string{"."}, extra...) {
+	return openAt(history, ".", extra...)
+}
+
+func OpenIsolated(history, root string) (*Workspace, error) { return openAt(history, root) }
+
+func openAt(history, root string, extra ...string) (*Workspace, error) {
+	w := &Workspace{history: history, isolated: root != "."}
+	for _, dir := range append([]string{root}, extra...) {
 		path, err := filepath.Abs(dir)
 		if err != nil {
 			return nil, err
@@ -55,6 +65,9 @@ func OpenWorkspace(history string, extra ...string) (*Workspace, error) {
 // Resolve follows the deepest existing ancestor, including for new files.
 // A broken symlink is not a missing directory.
 func (w *Workspace) Resolve(name string) (string, error) {
+	if !filepath.IsAbs(name) {
+		name = filepath.Join(w.roots[0], name)
+	}
 	abs, err := filepath.Abs(name)
 	if err != nil {
 		return "", err
@@ -82,6 +95,10 @@ func (w *Workspace) Resolve(name string) (string, error) {
 	for _, root := range w.roots {
 		rel, err := filepath.Rel(root, path)
 		if err == nil && filepath.IsLocal(rel) {
+			info, _ := os.Stat(path)
+			if protect.Sensitive(rel) || ignorePaths(root)(path, info != nil && info.IsDir()) {
+				return "", fmt.Errorf("protected workspace path: %s", rel)
+			}
 			return path, nil
 		}
 	}
@@ -93,7 +110,7 @@ func (w *Workspace) Bind(call *PreparedCall) error {
 	var args struct{ Path, Cwd string }
 	canon := CanonicalName(call.Tool.Name)
 	switch canon {
-	case "read", "write", "edit", "list_dir", "glob", "grep", "bash":
+	case "read", "write", "edit", "list_dir", "glob", "grep", "bash", "lsp":
 	default:
 		return nil
 	}
@@ -110,13 +127,16 @@ func (w *Workspace) Bind(call *PreparedCall) error {
 	}
 	// Execute using the checked path, avoiding a second interpretation of
 	// symlink/.. segments by the operating system.
-	if name != "" {
+	if name != "" || w.isolated {
 		rel, e := filepath.Rel(w.roots[0], path)
 		if e != nil || !filepath.IsLocal(rel) {
 			rel = path
 		}
 		if call.Tool.MainArgKey == "path" {
 			call.Resolved = filepath.ToSlash(rel)
+		}
+		if w.isolated {
+			rel = path
 		}
 		if filepath.IsAbs(name) || name != rel {
 			var raw map[string]json.RawMessage
@@ -131,9 +151,32 @@ func (w *Workspace) Bind(call *PreparedCall) error {
 			call.Args, _ = json.Marshal(raw)
 		}
 	}
+	if canon == "read" {
+		call.path = path
+	}
 	if canon == "write" || canon == "edit" {
 		call.workspace = w
 		call.path = path
+	}
+	return nil
+}
+
+// ReadVersions belongs to one agent. A child reading a file cannot refresh
+// its parent's view of that file.
+type ReadVersions struct{ files sync.Map }
+
+func (v *ReadVersions) check(path string) error {
+	if v == nil {
+		return nil
+	}
+	previous, ok := v.files.Load(path)
+	if !ok {
+		return nil
+	}
+	before := previous.(os.FileInfo)
+	now, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, now) || before.Size() != now.Size() || !before.ModTime().Equal(now.ModTime()) {
+		return fmt.Errorf("%s changed since your last read; read it again before editing", path)
 	}
 	return nil
 }
@@ -142,11 +185,15 @@ func (w *Workspace) Bind(call *PreparedCall) error {
 func (call *PreparedCall) Stage(run string) error {
 	if call.workspace != nil {
 		c, err := stageFile(call.path, call.Args, strings.HasPrefix(call.Tool.Name, "edit"))
+		// Validate the snapshot after staging, even when the old edit no longer matches.
+		if stale := call.Versions.check(call.path); stale != nil {
+			return stale
+		}
 		if err != nil {
 			return err
 		}
 		c.Run = run
-		call.change, call.Preview = c, c.diff()
+		call.change, call.Preview = c, c.diff(100)
 	}
 	return nil
 }
@@ -214,12 +261,12 @@ func stageFile(path string, raw json.RawMessage, edit bool) (*Change, error) {
 	return c, nil
 }
 
-func (c Change) diff() string {
+func (c Change) diff(limit int) string {
 	header := "Modify "
 	if c.Created {
 		header = "Create "
 	}
-	return header + c.Path + "\n" + strings.Join(compactDiffLines(string(c.Before), string(c.After), 100), "\n")
+	return header + c.Path + "\n" + strings.Join(compactDiffLines(string(c.Before), string(c.After), limit), "\n")
 }
 
 func fileRunner(edit bool) func(context.Context, json.RawMessage) (string, error) {
@@ -334,6 +381,21 @@ func (w *Workspace) apply(ctx context.Context, c *Change, old, history []Change)
 // Review selects the latest native change group or the last change for a
 // given path. Preflight the entire group before restoring any file.
 func (w *Workspace) Review(name string, undo bool) (string, error) {
+	out, err := w.review(name, undo, 100)
+	if errors.Is(err, errNoChanges) {
+		return err.Error(), nil
+	}
+	return out, err
+}
+
+var errNoChanges = errors.New("No recorded file changes")
+
+// FullDiff returns all lines in the latest native change group for copying.
+func (w *Workspace) FullDiff() (string, error) {
+	return w.review("", false, math.MaxInt)
+}
+
+func (w *Workspace) review(name string, undo bool, limit int) (string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	path := ""
@@ -354,13 +416,15 @@ func (w *Workspace) Review(name string, undo bool) (string, error) {
 			break
 		}
 		selected = append(selected, c)
-		diffs = append(diffs, c.diff())
+		if !undo {
+			diffs = append(diffs, c.diff(limit))
+		}
 		if name != "" {
 			break
 		}
 	}
 	if len(selected) == 0 {
-		return "No recorded file changes", nil
+		return "", errNoChanges
 	}
 	if !undo {
 		return strings.Join(diffs, "\n"), nil
@@ -401,4 +465,24 @@ func (w *Workspace) Review(name string, undo bool) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("Restored %d file(s)", len(selected)), nil
+}
+
+// ChangeStats counts the files and lines represented in the native diff for a run.
+func (w *Workspace) ChangeStats(run string) (files, added, removed int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	seen := make(map[string]bool)
+	for _, c := range w.changes {
+		if c.Run != run {
+			continue
+		}
+		_, _, start, oldEnd, newEnd := diffBounds(string(c.Before), string(c.After))
+		if !c.Created && oldEnd == start && newEnd == start {
+			continue
+		}
+		seen[c.Path] = true
+		added += newEnd - start
+		removed += oldEnd - start
+	}
+	return len(seen), added, removed
 }

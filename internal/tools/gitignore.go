@@ -182,3 +182,32 @@ func (m *gitignoreMatcher) ignored(relPath string, isDir bool) bool {
 	}
 	return ignored
 }
+
+// Engine exclusions apply even when a search bypasses Git ignores.
+func ignorePaths(root string) func(string, bool) bool {
+	if root == "" {
+		root, _ = os.Getwd()
+	}
+	m := new(gitignoreMatcher)
+	m.loadFile(filepath.Join(root, ".theengineignore"), "", "")
+	return func(path string, dir bool) bool {
+		if len(m.rules) == 0 {
+			return false
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return true
+		}
+		rel, err := filepath.Rel(root, abs)
+		if err != nil {
+			return true
+		}
+		for rel != "." && filepath.IsLocal(rel) {
+			if m.ignored(filepath.ToSlash(rel), dir) {
+				return true
+			}
+			rel, dir = filepath.Dir(rel), true
+		}
+		return false
+	}
+}

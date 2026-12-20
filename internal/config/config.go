@@ -14,6 +14,7 @@ import (
 
 	"github.com/adityaanilraut/theEngine/internal/mcp"
 	"github.com/adityaanilraut/theEngine/internal/permissions"
+	"github.com/adityaanilraut/theEngine/internal/protect"
 )
 
 const DefaultModel = "gpt-6-luna"
@@ -26,26 +27,37 @@ type Profile struct {
 	MaxSteps     int      `json:"max_steps,omitempty"`
 }
 
+// ModelPricing holds USD rates per 1M tokens for custom cost tracking.
+type ModelPricing struct {
+	Input  float64  `json:"input"`
+	Cached *float64 `json:"cached,omitempty"` // defaults to Input when omitted
+	Output float64  `json:"output"`
+}
+
 // Config is merged from defaults, OPENAI_* env vars, ~/.theengine/config.json,
 // trusted ./.theengine/config.json, THEENGINE_* env vars and finally flags.
 type Config struct {
-	BaseURL         string                `json:"base_url"`
-	APIKey          string                `json:"api_key"` // may reference env vars, e.g. "$GROQ_API_KEY"
-	Model           string                `json:"model"`
-	Profiles        map[string]Profile    `json:"profiles,omitempty"`
-	SubagentModel   string                `json:"subagent_model,omitempty"`
-	ReasoningEffort string                `json:"reasoning_effort"`
-	MaxTokens       int                   `json:"max_tokens"`
-	ContextWindow   int                   `json:"context_window"`
-	MaxSteps        int                   `json:"max_steps"`
-	MaxRetries      int                   `json:"max_retries"`
-	Permission      string                `json:"permission"` // allow, ask (default) or readonly
-	Allow           []string              `json:"allow"`
-	Deny            []string              `json:"deny"`
-	Verify          []string              `json:"verify,omitempty"` // shell commands run on stop after file edits
-	SearchURL       string                `json:"search_url,omitempty"`
-	WorkspaceDirs   []string              `json:"workspace_dirs,omitempty"`
-	MCPServers      map[string]mcp.Server `json:"mcp_servers"`
+	Sandbox         protect.Policy          `json:"sandbox"`
+	LSP             bool                    `json:"lsp"`
+	BaseURL         string                  `json:"base_url"`
+	APIKey          string                  `json:"api_key"` // may reference env vars, e.g. "$GROQ_API_KEY"
+	Model           string                  `json:"model"`
+	Profiles        map[string]Profile      `json:"profiles,omitempty"`
+	SubagentModel   string                  `json:"subagent_model,omitempty"`
+	ReasoningEffort string                  `json:"reasoning_effort"`
+	MaxTokens       int                     `json:"max_tokens"`
+	ContextWindow   int                     `json:"context_window"`
+	MaxSteps        int                     `json:"max_steps"`
+	MaxRetries      int                     `json:"max_retries"`
+	Permission      string                  `json:"permission"`               // allow, ask (default) or readonly
+	ShiftTabMode    string                  `json:"shift_tab_mode,omitempty"` // "cycle" (default: ask -> plan -> allow) or "plan"
+	Pricing         map[string]ModelPricing `json:"pricing,omitempty"`
+	Allow           []string                `json:"allow"`
+	Deny            []string                `json:"deny"`
+	Verify          []string                `json:"verify,omitempty"` // shell commands run on stop after file edits
+	SearchURL       string                  `json:"search_url,omitempty"`
+	WorkspaceDirs   []string                `json:"workspace_dirs,omitempty"`
+	MCPServers      map[string]mcp.Server   `json:"mcp_servers"`
 }
 
 // LoadWithTrust asks about project settings before expanding any project
@@ -55,7 +67,7 @@ func LoadWithTrust(approve func(project Config) bool) (Config, error) {
 		BaseURL:       cmp.Or(os.Getenv("OPENAI_BASE_URL"), "https://api.openai.com/v1"),
 		APIKey:        os.Getenv("OPENAI_API_KEY"),
 		Model:         DefaultModel,
-		ContextWindow: 128000,
+		ContextWindow: 300000,
 		MaxSteps:      200,
 		MaxRetries:    4,
 		Permission:    permissions.Ask,
@@ -114,6 +126,8 @@ func (cfg *Config) readFile(path string, review func(Config) bool) error {
 			return nil
 		}
 	}
+	previousSandbox := cfg.Sandbox
+	previousSandbox.PassEnv = slices.Clone(previousSandbox.PassEnv)
 	previousURL := cfg.BaseURL
 	previousDeny := slices.Clone(cfg.Deny)
 	raw := struct {
@@ -122,6 +136,9 @@ func (cfg *Config) readFile(path string, review func(Config) bool) error {
 	}{Config: cfg}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
+	}
+	if review != nil {
+		cfg.Sandbox = previousSandbox
 	}
 	cfg.Deny = mergeUnique(previousDeny, cfg.Deny)
 	if raw.APIKey != nil {
@@ -142,6 +159,16 @@ func (cfg Config) validate() error {
 	case permissions.Ask, permissions.Allow, permissions.ReadOnly:
 	default:
 		return fmt.Errorf("permission must be %q, %q or %q, got %q", permissions.Ask, permissions.Allow, permissions.ReadOnly, cfg.Permission)
+	}
+	switch cfg.ShiftTabMode {
+	case "", "cycle", "plan":
+	default:
+		return fmt.Errorf("shift_tab_mode must be \"cycle\" or \"plan\", got %q", cfg.ShiftTabMode)
+	}
+	for name, p := range cfg.Pricing {
+		if p.Input < 0 || p.Output < 0 || (p.Cached != nil && *p.Cached < 0) {
+			return fmt.Errorf("pricing for %q must not be negative", name)
+		}
 	}
 	if cfg.Model == "" {
 		return errors.New("model must not be empty")

@@ -99,28 +99,23 @@ func (s styler) keyHint(key, desc string) string {
 	return s.paint(sgrDim, key) + " " + s.paint(sgrMuted, desc)
 }
 
-// keyHints renders an optional muted prefix followed by key/description pairs
-// separated by " · ", falling back to truncated plain text without color.
+// Keep each shortcut and its label together on narrow terminals.
 func (s styler) keyHints(width int, prefix string, pairs ...[2]string) string {
-	parts := make([]string, 0, len(pairs)+1)
-	if prefix != "" {
-		parts = append(parts, s.paint(sgrMuted, prefix))
-	}
+	line := s.paint(sgrMuted, prefix)
+	sep := s.paint(sgrBorderMuted, " · ")
 	for _, p := range pairs {
-		if s.color {
-			parts = append(parts, s.keyHint(p[0], p[1]))
-		} else {
-			parts = append(parts, p[0]+" "+p[1])
+		hint := s.keyHint(p[0], p[1])
+		if line != "" {
+			if textWidth(line)+3+textWidth(hint) > width {
+				break
+			}
+			line += sep
 		}
+		line += hint
 	}
-	sep := " · "
-	if s.color {
-		sep = s.paint(sgrBorderMuted, sep)
-	}
-	return truncate(strings.Join(parts, sep), width)
+	return truncate(line, width)
 }
 
-// highlightRow pads line to width cells and paints it with the selection background.
 func (s styler) highlightRow(line string, width int) string {
 	return s.paint(sgrSelectBg, line+strings.Repeat(" ", max(0, width-textWidth(line))))
 }
@@ -340,7 +335,7 @@ func (s styler) paintDiffLine(line string) string {
 	switch {
 	case strings.HasPrefix(trimmed, "@@"):
 		return s.paint(sgrCyan, line)
-	case strings.HasPrefix(trimmed, "--- "), strings.HasPrefix(trimmed, "+++ "), strings.HasPrefix(trimmed, "Edit "), strings.HasPrefix(trimmed, "Create "):
+	case strings.HasPrefix(trimmed, "--- "), strings.HasPrefix(trimmed, "+++ "), strings.HasPrefix(trimmed, "Modify "), strings.HasPrefix(trimmed, "Edit "), strings.HasPrefix(trimmed, "Create "):
 		return s.paint(sgrBold, line)
 	case strings.HasPrefix(trimmed, "+ "):
 		return s.paint(sgrGreen, line)
@@ -417,7 +412,7 @@ func (s styler) formatDiff(diff string, maxLines, width int) []string {
 		i++
 	}
 	if truncated > 0 {
-		out = append(out, gutter+s.paint(sgrMuted, fmt.Sprintf("… +%d more lines · Ctrl+O details", truncated)))
+		out = append(out, gutter+s.paint(sgrMuted, fmt.Sprintf("… +%d more lines", truncated)))
 	}
 	return out
 }

@@ -190,11 +190,25 @@ type PromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens"`
 }
 
+type CompletionTokensDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens"`
+}
+
+// TokenCounts groups usage for requests without a provider-reported price.
+type TokenCounts struct {
+	Input  int `json:"input,omitempty"`
+	Cached int `json:"cached,omitempty"`
+	Output int `json:"output,omitempty"`
+}
+
 type Usage struct {
-	PromptTokens         int                  `json:"prompt_tokens"`
-	CompletionTokens     int                  `json:"completion_tokens"`
-	PromptTokensDetails  *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
-	PromptCacheHitTokens int                  `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptTokens            int                      `json:"prompt_tokens"`
+	CompletionTokens        int                      `json:"completion_tokens"`
+	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+	PromptCacheHitTokens    int                      `json:"prompt_cache_hit_tokens,omitempty"`
+	// Cost is the provider-reported USD cost when supplied (e.g. OpenRouter).
+	Cost float64 `json:"cost,omitempty"`
 }
 
 // CachedTokens returns the number of prompt tokens served from cache,
@@ -205,4 +219,13 @@ func (u Usage) CachedTokens() int {
 		return u.PromptTokensDetails.CachedTokens
 	}
 	return u.PromptCacheHitTokens
+}
+
+// ReasoningTokens returns the number of completion tokens spent on reasoning,
+// when reported by the provider.
+func (u Usage) ReasoningTokens() int {
+	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.ReasoningTokens > 0 {
+		return u.CompletionTokensDetails.ReasoningTokens
+	}
+	return 0
 }

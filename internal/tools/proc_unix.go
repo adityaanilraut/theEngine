@@ -34,7 +34,7 @@ func shellCommand(ctx context.Context, command string) *exec.Cmd {
 		sh = p
 	}
 	cmd := exec.CommandContext(ctx, sh, "-c", command)
-	cmd.Env = append(os.Environ(), "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0")
+
 	SetProcessGroup(cmd)
 	cmd.Cancel = func() error {
 		pgid := -cmd.Process.Pid

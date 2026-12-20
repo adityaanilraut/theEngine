@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/adityaanilraut/theEngine/internal/llm"
+	"github.com/adityaanilraut/theEngine/internal/permissions"
+	"github.com/adityaanilraut/theEngine/internal/protect"
 	"github.com/adityaanilraut/theEngine/internal/textutil"
 	"github.com/adityaanilraut/theEngine/internal/tools"
 )
@@ -30,7 +33,16 @@ type TaskResult struct {
 type taskKey struct{}
 
 func (a *Agent) ReportTask(ctx context.Context, err error) TaskResult {
-	result := TaskResult{a.runID, outcomeFor(err), a.stats, a.effects}
+	return a.reportTask(ctx, err, a.effects)
+}
+
+// ReportIsolatedTask keeps unmerged file effects out of parent verification.
+func (a *Agent) ReportIsolatedTask(ctx context.Context, err error) TaskResult {
+	return a.reportTask(ctx, err, Effects{})
+}
+
+func (a *Agent) reportTask(ctx context.Context, err error, effects Effects) TaskResult {
+	result := TaskResult{a.runID, outcomeFor(err), a.Stats(), effects}
 	if dst, ok := ctx.Value(taskKey{}).(*TaskResult); ok {
 		*dst = result
 	}
@@ -77,6 +89,21 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall, truncated bo
 	concurrent := func(i int) bool {
 		return batch[i].prepared != nil && batch[i].prepared.Concurrent && !batch[i].prepared.MayWrite
 	}
+	canParallelWrite := a.Perm == nil || a.Perm.Mode == permissions.Allow
+	parallelFileWrite := func(i int) (string, bool) {
+		if !canParallelWrite || batch[i].prepared == nil {
+			return "", false
+		}
+		canon := tools.CanonicalName(batch[i].prepared.Tool.Name)
+		if canon != "edit" && canon != "write" {
+			return "", false
+		}
+		target := batch[i].prepared.Target
+		if target == "" {
+			return "", false
+		}
+		return filepath.Clean(target), true
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	execute := func(i int) {
@@ -86,6 +113,33 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall, truncated bo
 		}
 	}
 	for i := 0; i < len(batch); {
+		if target, ok := parallelFileWrite(i); ok {
+			seenPaths := map[string]bool{target: true}
+			j := i + 1
+			for j < len(batch) {
+				nextTarget, nextOK := parallelFileWrite(j)
+				if !nextOK || seenPaths[nextTarget] {
+					break
+				}
+				seenPaths[nextTarget] = true
+				j++
+			}
+			if j == i+1 {
+				execute(i)
+			} else {
+				var wg sync.WaitGroup
+				for k := i; k < min(j, i+parallelism); k++ {
+					wg.Go(func() {
+						for n := k; n < j; n += parallelism {
+							execute(n)
+						}
+					})
+				}
+				wg.Wait()
+			}
+			i = j
+			continue
+		}
 		if !concurrent(i) {
 			execute(i)
 			i++
@@ -95,11 +149,31 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall, truncated bo
 		for j < len(batch) && concurrent(j) {
 			j++
 		}
+		// Coalesce identical inspections only within this read-only group.
+		// A write, a new model step or a new turn always gets a fresh read.
+		seen := make(map[llm.FunctionCall]int)
+		for n := i; n < j; n++ {
+			p := batch[n].prepared
+			switch tools.CanonicalName(p.Tool.Name) {
+			case "read", "grep", "glob", "list_dir":
+				key := calls[n].Function
+				if first, ok := seen[key]; ok {
+					results[n].Activity = ToolActivity{
+						CallID: calls[n].ID, Name: p.Tool.Name, State: ToolDone,
+						Output: fmt.Sprintf("Duplicate request skipped. See result for call %s in this batch.", calls[first].ID),
+					}
+				} else {
+					seen[key] = n
+				}
+			}
+		}
 		var wg sync.WaitGroup
 		for k := i; k < min(j, i+parallelism); k++ {
 			wg.Go(func() {
 				for n := k; n < j; n += parallelism {
-					execute(n)
+					if results[n].Activity.State == "" {
+						execute(n)
+					}
 				}
 			})
 		}
@@ -143,7 +217,7 @@ func (a *Agent) execute(ctx context.Context, in invocation) (r ToolResult) {
 	p := in.prepared
 	target := ""
 	if p != nil {
-		target = p.Target
+		target = protect.Redact(p.Target)
 	}
 	entry := NewToolActivity(in.call.Function.Name, target)
 	entry.RunID, entry.PromptID, entry.CallID, entry.Step = a.runID, a.promptID, in.call.ID, a.step
@@ -167,12 +241,12 @@ func (a *Agent) execute(ctx context.Context, in invocation) (r ToolResult) {
 			e.State = ToolDone
 		}
 		if r.Err != nil {
-			log("  ✗ " + label + ": " + textutil.OneLine(r.Err.Error(), 120))
+			log(fmt.Sprintf("  ✗ %s (%s): %s", label, e.Duration, textutil.OneLine(protect.Redact(r.Err.Error()), 120)))
 			e.Output = strings.TrimSpace(e.Output + "\nerror: " + r.Err.Error())
 		} else if a.Verbose {
 			log(fmt.Sprintf("  ✓ %s (%s, %dB)", label, e.Duration, len(e.Output)))
 		}
-		e.Output = textutil.Truncate(e.Output, tools.MaxOutput)
+		e.Output = textutil.Truncate(protect.Redact(e.Output), tools.MaxOutput)
 		if a.Journal != nil && r.journalErr == nil {
 			r.journalErr = a.Journal(*e)
 		}
@@ -185,6 +259,7 @@ func (a *Agent) execute(ctx context.Context, in invocation) (r ToolResult) {
 		return
 	}
 	if a.Files != nil {
+		p.Versions = &a.versions
 		if r.Err = a.Files.Bind(p); r.Err != nil {
 			return
 		}
@@ -215,6 +290,7 @@ func (a *Agent) execute(ctx context.Context, in invocation) (r ToolResult) {
 	var diff strings.Builder
 	canon := tools.CanonicalName(entry.Name)
 	ctx = tools.WithUpdate(ctx, func(line string) {
+		line = protect.Redact(line)
 		if canon == "edit" || canon == "write" {
 			mu.Lock()
 			if diff.Len() < tools.MaxOutput {

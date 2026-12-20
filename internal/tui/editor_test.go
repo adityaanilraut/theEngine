@@ -78,8 +78,10 @@ func TestEditorUpDownMultiline(t *testing.T) {
 	if e.moveRow(-1, 0, 80) {
 		t.Fatal("up on first line should report false")
 	}
-	if !e.moveRow(1, 0, 80) || !e.moveRow(1, 0, 80) || e.moveRow(1, 0, 80) {
-		t.Fatal("down should move twice then report false")
+	for i, want := range []bool{true, true, false} {
+		if got := e.moveRow(1, 0, 80); got != want {
+			t.Fatalf("down move %d returned %v, want %v", i+1, got, want)
+		}
 	}
 }
 
@@ -150,6 +152,9 @@ func TestCompleteCommands(t *testing.T) {
 		{"/mo", []string{"/model "}},
 		{"/s", []string{"/sessions ", "/skills ", "/status "}},
 		{"/se", []string{"/sessions "}},
+		{"/thinking ", []string{"default", "none", "low", "medium", "high", "xhigh", "max"}},
+		{"/thinking x", []string{"xhigh"}},
+		{"/thinking m", []string{"medium", "max"}},
 		{"hello /mo", nil},
 	} {
 		got := complete(tc.prefix, len(tc.prefix), cmds).choices

@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // Responses uses flat function definitions and separate items for each call
 // and result. Replay the local transcript so switching APIs needs no server state.
-func responsesBody(req ChatRequest) ([]byte, error) {
+func responsesBody(req ChatRequest, includeEncrypted bool) ([]byte, error) {
 	input := make([]any, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		switch {
@@ -52,8 +53,15 @@ func responsesBody(req ChatRequest) ([]byte, error) {
 		tools = append(tools, flat)
 	}
 	body := map[string]any{"model": req.Model, "input": input, "tools": tools, "stream": true, "store": false}
-	if req.ReasoningEffort != "" {
-		body["reasoning"] = map[string]string{"effort": req.ReasoningEffort}
+	effort := req.ReasoningEffort
+	if effort == "" && (req.Model == "gpt-6-luna" || strings.HasPrefix(req.Model, "gpt-6-luna-")) {
+		effort = "medium"
+	}
+	if effort != "" {
+		body["reasoning"] = map[string]string{"effort": effort}
+		if includeEncrypted && effort != "none" {
+			body["include"] = []string{"reasoning.encrypted_content"}
+		}
 	}
 	if req.MaxTokens > 0 {
 		body["max_output_tokens"] = req.MaxTokens
@@ -72,9 +80,10 @@ type responseResult struct {
 	} `json:"incomplete_details"`
 	Output []json.RawMessage `json:"output"`
 	Usage  struct {
-		Input   int                  `json:"input_tokens"`
-		Output  int                  `json:"output_tokens"`
-		Details *PromptTokensDetails `json:"input_tokens_details"`
+		Input         int                      `json:"input_tokens"`
+		Output        int                      `json:"output_tokens"`
+		Details       *PromptTokensDetails     `json:"input_tokens_details"`
+		OutputDetails *CompletionTokensDetails `json:"output_tokens_details"`
 	} `json:"usage"`
 }
 
@@ -139,7 +148,12 @@ func readResponse(r io.Reader, isJSON bool, onText func(string), start func()) (
 
 func (r responseResult) finish(onText func(string), start func()) (Message, Usage, error) {
 	msg := Message{Role: "assistant", FinishReason: "stop"}
-	usage := Usage{PromptTokens: r.Usage.Input, CompletionTokens: r.Usage.Output, PromptTokensDetails: r.Usage.Details}
+	usage := Usage{
+		PromptTokens:            r.Usage.Input,
+		CompletionTokens:        r.Usage.Output,
+		PromptTokensDetails:     r.Usage.Details,
+		CompletionTokensDetails: r.Usage.OutputDetails,
+	}
 	if hasJSONError(r.Error) {
 		return Message{}, usage, fmt.Errorf("API error: %s", r.Error)
 	}

@@ -4,7 +4,7 @@ package tools
 
 import (
 	"context"
-	"os"
+
 	"os/exec"
 	"strconv"
 	"syscall"
@@ -34,7 +34,7 @@ func killTree(cmd *exec.Cmd) error {
 func shellCommand(ctx context.Context, command string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "cmd.exe")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: "cmd.exe /C " + command}
-	cmd.Env = append(os.Environ(), "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0")
+
 	cmd.Cancel = func() error { return killTree(cmd) }
 	cmd.WaitDelay = 2 * time.Second
 	return cmd

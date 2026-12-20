@@ -41,7 +41,10 @@ func TestPermissions(t *testing.T) {
 	p.Ask = func(context.Context, Request) (string, error) { return "a", nil }
 	checkTool(ctx, p, bash, args("ls"))
 	p.Ask = nil
-	if err := checkTool(ctx, p, bash, args("pwd")); err != nil {
+	if err := checkTool(ctx, p, bash, args("pwd")); err == nil {
+		t.Error("approval expanded to another command")
+	}
+	if err := checkTool(ctx, p, bash, args("ls")); err != nil {
 		t.Errorf("always: %v", err)
 	}
 	ro := &Permissions{Mode: ReadOnly, Allow: []string{"bash:*", "write_file"}}

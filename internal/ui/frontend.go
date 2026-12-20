@@ -41,11 +41,16 @@ type Status struct {
 	Plan        bool
 	Permission  string
 	Model       string
+	GitBranch   string
+	GitDirty    bool
 	Tokens      int
 	ContextSize int
+	InputBudget int
 	PromptTok   int
 	CompTok     int
 	CachedTok   int
+	Cost        float64
+	HasCost     bool
 	Thinking    string
 }
 
@@ -64,6 +69,19 @@ type Workspace interface {
 	Replay([]llm.Message, []agent.ToolActivity)
 	PickSession([]*session.Session, string) (id string, selected bool)
 	InspectTools()
+}
+
+// Choice is one item shown in an interactive selection picker.
+type Choice struct {
+	ID     string
+	Title  string
+	Detail string
+}
+
+// ChoicePicker is optionally implemented by frontends that support interactive
+// selection lists (such as /model and /thinking pickers).
+type ChoicePicker interface {
+	PickChoice(title string, items []Choice) (id string, selected bool)
 }
 
 type Command struct {

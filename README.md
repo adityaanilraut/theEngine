@@ -6,7 +6,7 @@
 
 Supports OpenAI-compatible Chat Completions (including Ollama and LM Studio) and the OpenAI Responses API, with an inline Bubble Tea TUI, persistent sessions, native coding tools, background jobs, delegation, goals, cron schedules, and MCP servers.
 
-[![Version](https://img.shields.io/badge/version-0.1.0-0ea5e9)](https://github.com/adityaanilraut/theEngine)
+[![Version](https://img.shields.io/badge/version-0.2.0-0ea5e9)](https://github.com/adityaanilraut/theEngine)
 [![Go](https://img.shields.io/badge/go-1.26+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![CI](https://github.com/adityaanilraut/theEngine/actions/workflows/ci.yml/badge.svg)](https://github.com/adityaanilraut/theEngine/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -20,7 +20,7 @@ Supports OpenAI-compatible Chat Completions (including Ollama and LM Studio) and
 ## Highlights
 
 - **Single static binary** — compiled with `CGO_ENABLED=0` for macOS, Linux, and Windows (`amd64` / `arm64`).
-- **Inline Bubble Tea TUI** — preserves native terminal scrollback, live streaming Markdown, intra-line diff previews, command/path completion, and approval prompts (with `-plain` and `NO_COLOR=1` fallbacks).
+- **Inline Bubble Tea TUI** — preserves native terminal scrollback, live streaming Markdown, intra-line diff previews, fuzzy file completion, searchable tool output, and approval prompts (with `-plain` and `NO_COLOR=1` fallbacks).
 - **Any OpenAI-compatible backend** — works out of the box with OpenAI, OpenRouter, Ollama, LM Studio, or any custom endpoint via Chat Completions or the Responses API.
 - **Safety & project trust** — granular `ask` / `allow` / `readonly` modes, wildcard `allow` / `deny` rules, workspace path confinement, explicit project config trust, undo snapshots, and automated `verify` checks.
 - **Built for real workflows** — parallel read tools, mid-turn steering & follow-up queues, subagent delegation, background jobs, autonomous `/goal` budgets, `/cron` schedules, skills, prompt templates, and stdio/HTTP MCP servers.
@@ -36,7 +36,7 @@ go install github.com/adityaanilraut/theEngine/cmd/theengine@latest
 # Or build from source
 git clone https://github.com/adityaanilraut/theEngine.git
 cd theEngine
-make build                        # build ./bin/theengine (version 0.1.0)
+make build                        # build ./bin/theengine (version 0.2.0)
 make test                         # go mod verify, go vet, and go test -race ./...
 make dist                         # cross-compile macOS, Linux, and Windows into ./dist/
 ```
@@ -95,13 +95,17 @@ Interactive mode runs an inline Bubble Tea TUI that preserves native scrollback.
 | `Alt+Enter`, `Ctrl+J`, `Shift+Enter` | Insert newline (`\` line continuation in `-plain`) |
 | `↑` / `↓` | Move across lines or browse input history |
 | `/` | Filter and insert slash commands (`↑`/`↓`, `Enter`/`Tab`) |
-| `Tab` | Complete `/commands` and `@paths` |
+| `Tab` | Complete `/commands` and `@paths`. Tab on an empty prompt leaves permissions unchanged |
 | `Ctrl+O` / `Ctrl+T` | Inspect recent tool output and diffs / latest thinking |
+| `/` in a tool result | Find matching lines, then use `Enter` and `n` / `N` for next / previous |
+| `Ctrl+R` / `Ctrl+L` | Search this directory’s prompt history / clear the screen while keeping the conversation |
+| `Shift+Tab` / `Alt+T` | Cycle mode / reasoning effort |
 | `Ctrl+G` | Open the background agents panel |
 | `Ctrl+A` / `Ctrl+E`, `Alt+←` / `Alt+→` | Line start/end, word left/right |
 | `Ctrl+W`, `Ctrl+U`, `Ctrl+K` | Delete word, to line start, or to line end |
 | `Esc` / `Ctrl+C` | Interrupt turn or clear draft; `Esc` denies approval, `Ctrl+C`/`Ctrl+D` on empty idle prompt exits |
-| `y` / `n` / `a` / `f` (approval) | Allow once, deny, allow tool until exit, or deny with feedback (`Enter` confirms) |
+| `d` (bash approval) | Switch between the command preview and full JSON arguments |
+| `y` / `n` / `a` / `f` (approval) | Allow once, deny, allow tool until exit (exact arguments for bash), or deny with feedback (`Enter` confirms) |
 
 ### Slash Commands & Escapes
 
@@ -114,22 +118,36 @@ Interactive mode runs an inline Bubble Tea TUI that preserves native scrollback.
 | `/tasks [id\|stop id]` | List, inspect, or stop background jobs |
 | `/agents` | List built-in (`coder`, `explore`, `plan`), custom profiles, and resumable child agents |
 | `/plan [on\|off\|show\|approve\|req]` | Toggle plan mode, inspect saved plan, or approve implementation |
+| `/checkpoints` | List saved turns with file changes, newest first |
+| `/rewind ID [files\|chat\|both]` | Restore the state before the selected turn |
+| `/worktrees [diff ID\|apply ID\|discard ID]` | Inspect or integrate isolated agent changes |
 | `/diff [path]` / `/undo [path]` | Preview or restore the latest native write/edit group |
+| `/copy [last\|diff\|plan]` | Copy the latest response, complete native diff, or saved plan |
+| `/rename <title>` | Rename the current session |
+| `/tokens` | Inspect context, auto-compaction threshold, cache hits, and session cost |
 | `/new` / `/sessions` / `/resume [id]` | Start, list, or resume sessions in the current directory |
 | `/compact` | Summarize older conversation to free context |
-| `/model [name]` | Show or switch the active model |
-| `/thinking [default\|off\|low\|medium\|high]` | Control reasoning effort (uses `/responses` on OpenAI `gpt-6-luna` when enabled) |
+| `/model [name]` | Open the model picker or switch directly by name |
+| `/thinking [default\|none\|low\|medium\|high\|xhigh\|max]` | Control reasoning effort (uses `/responses` on OpenAI `gpt-6-luna` when enabled) |
 | `/output` | Open the tool output and diff picker (same as `Ctrl+O`) |
 | `/tools` / `/skills` / `/prompts` | List active tools, loaded skills, or prompt templates |
 | `/status` | Show model, session, token estimate, permission mode, goal, thinking, and cache hit rate |
 | `/queue <message>` | Queue a follow-up during a run (sent immediately when idle) |
-| `/help` / `/exit` (`/quit`) | Show shortcuts or exit |
+| `/help` / `/exit` (`/quit`) | Filter commands and view shortcuts in the TUI, or exit |
+
+Type `@model.go` or `@mdl` to find files by name across the project. Within equally good matches, recent edits and Git changes come first. The background search follows the glob tool’s ignore rules and stops after 50,000 files or three seconds. Explicit directory completion remains available. The TUI reports skipped or shortened attachments.
+
+Consecutive reads share one transcript line. Open `Ctrl+O` to inspect each result. The footer warns at 90% of the auto-compaction threshold, and `/tokens` shows detailed usage. After edits, the file and line counts reflect the native diff preview, including unchanged lines between separated edits. Shell changes are excluded. The summary shows `✓ Verified` only when configured checks ran and passed.
+
+Prompt history lives under `~/.theengine/histories/` in a separate file per working directory. Set `THEENGINE_NO_HISTORY=1` to keep input history in memory only. Saved conversations are independent. The old shared history file is left untouched and no longer loaded.
+
+Session cost combines provider-reported charges with estimates for remaining requests using each model’s rates. If a rate is missing, the total is unavailable. For older sessions, aggregate tokens without a reported cost use the saved model. To specify rates in USD per million tokens, add e.g. `"pricing": {"my-model": {"input": 2, "cached": 0.5, "output": 8}}` to your config.
 
 ## Configuration
 
 Settings merge in order (later wins):
 
-1. Defaults (`https://api.openai.com/v1`, `gpt-6-luna`, `context_window: 128000`, `max_steps: 200`, `max_retries: 4`, `permission: "ask"`)
+1. Defaults (`https://api.openai.com/v1`, `gpt-6-luna`, `context_window: 300000`, `max_steps: 200`, `max_retries: 4`, `permission: "ask"`)
 2. `OPENAI_API_KEY`, `OPENAI_BASE_URL`
 3. `~/.theengine/config.json` (relocated by `THEENGINE_HOME`)
 4. Trusted `./.theengine/config.json`
@@ -141,7 +159,7 @@ Settings merge in order (later wins):
   "base_url": "https://openrouter.ai/api/v1",
   "api_key": "$OPENROUTER_API_KEY",
   "model": "anthropic/claude-sonnet-4.5",
-  "context_window": 200000,
+  "context_window": 300000,
   "max_tokens": 0,
   "max_steps": 200,
   "max_retries": 4,
@@ -169,7 +187,9 @@ For local servers, set `base_url` to `http://localhost:11434/v1` (Ollama) or `ht
 
 ### Project Trust & Verification
 
-Interactive startup asks whether to trust `./.theengine/config.json` for the current run. Declining or running headless loads only its `deny` rules (pass `-trust-project` to opt in). Configured `verify` commands run in order after relevant mutations (including delegated edits and potentially mutating shell/MCP calls), with up to two repair attempts within `max_steps`. A failing required check returns a nonzero exit code.
+Interactive startup asks whether to trust `./.theengine/config.json` for the current run. Declining or running headless loads only its `deny` rules (pass `-trust-project` to opt in). Configured `verify` commands run in order after relevant mutations (including delegated edits and potentially mutating shell/MCP calls), with up to two repair attempts within `max_steps`. For an exact `go test ./...` entry, the engine first tests affected Go packages it can identify from native edits. The full suite still runs after those pass. A failing required check returns a nonzero exit code.
+
+Within a parallel batch, identical file reads and searches share one execution. Later steps inspect the filesystem again. Native edits check file identity, size and modification time against the agent’s last read, then compare the staged contents again before writing.
 
 ## Tools & Permissions
 
@@ -189,12 +209,53 @@ Interactive startup asks whether to trust `./.theengine/config.json` for the cur
 - The legacy names `read_file`, `edit_file`, and `write_file` are still accepted in rules, profiles, and saved conversations.
 - Native paths, shell `cwd`, and `@file` attachments are constrained to the current directory plus `workspace_dirs` (symlinks resolved). Undo snapshots live under `~/.theengine/undo` (max 100 changes, 32 MiB total, 10 MiB per file).
 
+## Checkpoints and isolated agents
+
+**Rewind.** Run `/checkpoints`, then `/rewind ID` to restore files and chat to just before that turn. Use `files` or `chat` to restore one side. Chat includes the plan and todos. Usage, goals, schedules, Git history and the index stay unchanged. File rewind checks for subsequent edits before writing and consumes the selected and newer checkpoints. Chat-only rewind keeps the files and checkpoints.
+
+The engine captures regular files in the primary workspace before the first authorized mutation and compares them at turn end. This includes shell changes and existing uncommitted files. Shell escapes and applied worktree patches also create checkpoints. Avoid simultaneous manual edits during a turn. Changes made during capture can be included and background writes after turn end are outside that checkpoint. Interrupted processes may leave no completed checkpoint.
+
+The last 20 changed turns are stored under `$THEENGINE_HOME/checkpoints` with private file permissions. Each scan is limited to 64 MiB and 20,000 files. Oversized scans and changes to ignore rules report a warning and skip checkpointing. Git-ignored files, default search exclusions, protected paths, symlinks and extra workspace roots are excluded. Snapshots contain original bytes and conversation history. Treat them as private data.
+
+**Parallel edits.** Start at the repository root with an existing commit. Ask the agent to delegate each task with `isolate: true` and `background: true`. Each gets a detached Git worktree from committed HEAD, independent native tools, shell working directory and verification. Parent uncommitted changes are excluded. Resume by child ID while the worktree exists. MCP tools are unavailable in isolated children. Worktrees separate changes but share Git metadata and do not restrict shell access by themselves.
+
+1. Use `/tasks` to check completion and `/worktrees` to find the agent ID.
+2. Run `/worktrees diff ID` to review the patch, including non-ignored new files.
+3. Run `/worktrees apply ID` to check for conflicts and apply the reviewed patch without staging it. Changed patches need another review. Use `/worktrees discard ID` to abandon changes.
+
+Apply and discard remove the temporary worktree, including ignored build outputs. Resolve conflicts before retrying. Neither action creates a commit.
+
+## Shell policy and language servers
+
+These settings are opt-in. Add them to the user configuration at `~/.theengine/config.json`.
+
+```json
+{
+  "sandbox": { "enabled": true, "network": false, "pass_env": ["GOPATH"] },
+  "lsp": true
+}
+```
+
+**Shell policy.** The macOS sandbox uses `sandbox-exec` for foreground and background commands, shell escapes, verification and language servers. It permits workspace writes, blocks Git metadata writes and common credential paths, and allows reads from selected system directories. Network access is disabled unless enabled explicitly. Tools requiring external caches or temporary directories may need workspace-local paths. On unsupported platforms an enabled sandbox refuses execution. Project configuration cannot override the user sandbox. MCP servers, native Web tools and Git worktree management are outside this sandbox.
+
+Subprocess environments use a small OS variable allowlist even without sandboxing. Add required variables via `sandbox.pass_env` for shells and language servers, or per-server `env` for MCP. Native tools and attachments block common credential paths such as `.env`, SSH keys and PEM files. Add Git-style patterns to a workspace-root `.theengineignore` for further native exclusions. These patterns do not constrain external processes. Common credential formats are masked in tool results and text attachments. Redaction is best effort. Raw prompts, snapshots, tool arguments and unsandboxed shell spill files may still contain secrets.
+
+**Code intelligence.** With `lsp` enabled, the agent can request `definition`, `references`, `hover`, `symbols`, `diagnostics` and a `rename` preview. Apply reviewed rename edits with the normal file tools. Inputs use one-based lines and UTF-16 columns. Results use zero-based LSP positions. Each query starts a fresh installed server with a 30-second timeout. Diagnostics require server push support. Only enable language servers for trusted projects, as some run project tooling.
+
+| Language | Executable on PATH |
+|---|---|
+| Go | `gopls` |
+| JavaScript and TypeScript | `typescript-language-server` |
+| Python | `pyright-langserver` |
+| Rust | `rust-analyzer` |
+| C and C++ | `clangd` |
+
 ## Features in Brief
 
 - **Steering & queues:** Typing during a turn steers the run (superseding preparation or streaming text; tool batches settle first). `/queue <msg>` adds a follow-up. On stop, pending messages return to the editor.
 - **Goals & schedules:** `/goal` tracks cumulative step/token limits and wall-clock deadlines. `/cron` stores up to 50 local-time 5-field schedules per session (recurring schedules expire after 7 days); prompts dispatch only when idle outside plan/read-only/goal modes, coalescing missed runs.
 - **Skills, prompts & instructions:** Skills load from `.theengine/skills`, `.agents/skills`, and `.claude/skills` (`<name>/SKILL.md`, project and home). Prompt templates load from `.theengine/prompts` and `$THEENGINE_HOME/prompts`. Project instructions load from `AGENTS.override.md`, `AGENTS.md`, `THEENGINE.md`, or `CLAUDE.md`.
-- **Sessions & compaction:** Sessions persist as JSON snapshots under `$THEENGINE_HOME/sessions/<id>.json` with an adjacent `<id>.jsonl` mutation journal and single-writer lock. On restart, missing results are marked unknown and never auto-replayed. Context compacts automatically at 80% of `context_window` (or on overflow retry).
+- **Sessions & compaction:** Sessions persist as JSON snapshots under `$THEENGINE_HOME/sessions/<id>.json` with an adjacent `<id>.jsonl` mutation journal and single-writer lock. On restart, missing results are marked unknown and never auto-replayed. Context compacts automatically at 95% of `context_window` (285,000 tokens by default). Compaction can happen earlier to reserve space for output or when retrying after a provider context overflow.
 
 ## Architecture
 

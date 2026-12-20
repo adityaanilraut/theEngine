@@ -18,12 +18,14 @@ import (
 	"github.com/adityaanilraut/theEngine/internal/ui"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() { os.Exit(run()) }
 
 func run() int {
 	model := flag.String("m", "", "model to use (default "+config.DefaultModel+")")
+	thinking := flag.String("thinking", "", "reasoning effort override (none, low, medium, high)")
+	todosFlag := flag.Bool("todos", false, "enable todo_write tool in headless mode")
 	prompt := flag.String("p", "", "run this prompt headless and exit")
 	headlessFlag := flag.Bool("headless", false, "run in headless mode (non-interactive; also implied by -p, prompt args or piped stdin)")
 	finalOnly := flag.Bool("final-only", false, "run headless and print only the final answer to stdout")
@@ -100,6 +102,9 @@ func run() int {
 	if *model != "" {
 		cfg.Model = *model
 	}
+	if *thinking != "" {
+		cfg.ReasoningEffort = *thinking
+	}
 	if *yes {
 		cfg.Permission = permissions.Allow
 	}
@@ -151,8 +156,12 @@ func run() int {
 			a.Close()
 			os.Exit(130)
 		}, a.Commands())
+		tuiUI.SetShortcuts(a.CycleMode, a.CycleThinking)
 	}
 	a.SetVerbose(*verboseLog)
+	if *todosFlag {
+		a.SetEnableTodos(true)
+	}
 	if err := a.Load(sess); err != nil {
 		fe.Error("load session: " + err.Error())
 		return 1
@@ -162,6 +171,12 @@ func run() int {
 	}
 	if !headless {
 		a.Interactive()
+		if tuiUI != nil {
+			tuiUI.Close()
+		}
+		if id := a.ResumeID(); id != "" {
+			fmt.Fprintln(os.Stderr, "Resume with theengine -r "+id)
+		}
 		return 0
 	}
 	if *finalOnly {

@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/adityaanilraut/theEngine/internal/agent"
 	"github.com/adityaanilraut/theEngine/internal/permissions"
@@ -45,36 +46,50 @@ type activeTool struct {
 }
 
 type model struct {
-	a           *Adapter
-	st          styler
-	width       int
-	height      int
-	busy        func(string)
-	ticking     bool
-	started     time.Time
-	frame       int
-	status      ui.Status
-	partial     partialMsg
-	prompt      string
-	ed          editor
-	approval    approvalState
-	asks        []askMsg // pending approvals, first is shown
-	commands    []ui.Command
-	matches     completion
-	queue       queueMsg
-	quitting    bool
-	progress    progressMsg
-	activeTools map[uint64]activeTool
-	toolHistory []agent.ToolActivity
-	reasoning   string
-	picker      *picker
-	details     *detailPage
-	agents      agentPanel
-	cursorSync  bool
+	gitGeneration   int
+	priorities      map[string]int
+	files           []string
+	indexing        bool
+	a               *Adapter
+	st              styler
+	width           int
+	height          int
+	busy            func(string)
+	ticking         bool
+	started         time.Time
+	frame           int
+	status          ui.Status
+	partial         partialMsg
+	prompt          string
+	ed              editor
+	historyPath     string
+	approval        approvalState
+	asks            []askMsg // pending approvals, first is shown
+	commands        []ui.Command
+	matches         completion
+	queue           queueMsg
+	quitting        bool
+	progress        progressMsg
+	activeTools     map[uint64]activeTool
+	toolHistory     []agent.ToolActivity
+	changed, failed bool
+	reasoning       string
+	picker          *picker
+	details         *detailPage
+	agents          agentPanel
+	cursorSync      bool
 }
 
 func newModel(a *Adapter, color bool) *model {
 	return &model{a: a, st: styler{color: color}, prompt: defaultPrompt}
+}
+
+func (m *model) loadHistory(path string) {
+	m.historyPath = path
+	if entries := loadHistory(path); len(entries) > 0 {
+		m.ed.history = entries
+		m.ed.hIdx = len(entries)
+	}
 }
 
 func (m *model) Init() tea.Cmd { return nil }
@@ -85,6 +100,9 @@ func tick() tea.Cmd {
 
 // emit hands an event to the adapter without blocking the event loop.
 func (m *model) emit(ev event) bool {
+	if m.operating() && (ev.kind == evTogglePlan || ev.kind == evCycleThinking) {
+		return false
+	}
 	select {
 	case m.a.events <- ev:
 		return true
@@ -100,8 +118,35 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.a.width.Store(int32(msg.Width))
 	case partialMsg:
 		m.partial = msg
+	case helpMsg:
+		m.openHelp(string(msg))
 	case statusMsg:
+		msg.GitBranch, msg.GitDirty = m.status.GitBranch, m.status.GitDirty
 		m.status = ui.Status(msg)
+	case projectFilesMsg:
+		if msg.generation == m.gitGeneration {
+			m.files, m.indexing = msg.paths, false
+			if m.matches.path != "" && m.matches.selected == 0 {
+				m.refreshCompletions()
+			}
+		}
+	case refreshGitMsg:
+		m.files, m.indexing = nil, false
+		m.gitGeneration++
+		generation := m.gitGeneration
+		return m, func() tea.Msg {
+			branch, dirty, paths := msg()
+			return gitMsg{generation, branch, dirty, paths}
+		}
+	case gitMsg:
+		if msg.generation == m.gitGeneration {
+			m.status.GitBranch, m.status.GitDirty = msg.branch, msg.dirty
+			m.priorities = pathPriorities(msg.paths, m.toolHistory)
+			if m.matches.path != "" && m.matches.selected == 0 {
+				m.refreshCompletions()
+				return m, m.indexFiles()
+			}
+		}
 	case promptMsg:
 		m.prompt = string(msg)
 	case commandsMsg:
@@ -115,11 +160,18 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.startSpinner()
 		}
 	case busyMsg:
-		if !m.operating() {
+		wasOperating := m.operating()
+		if !wasOperating {
 			m.started = time.Time{}
+		}
+		if msg != nil {
+			m.changed, m.failed = false, false
 		}
 		m.busy = msg
 		if m.operating() {
+			if !wasOperating && len(m.matches.choices) > 0 {
+				m.refreshCompletions()
+			}
 			return m, m.startSpinner()
 		}
 	case agentModeMsg:
@@ -169,12 +221,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case toolMsg:
 		m.updateTool(agent.ToolActivity(msg))
 	case toolHistoryMsg:
+		m.changed, m.failed = false, false
 		m.toolHistory = msg
 		m.activeTools = nil
 	case reasoningMsg:
 		m.reasoning = string(msg)
 	case pickSessionMsg:
-		m.picker = &picker{title: "Resume session", items: msg.items, reply: msg.reply}
+		title := msg.title
+		if title == "" {
+			title = "Resume session"
+		}
+		m.picker = &picker{title: title, items: msg.items, reply: msg.reply, emptyMsg: "No matches"}
 		m.details = nil
 	case inspectToolsMsg:
 		m.details = nil
@@ -187,6 +244,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case len(m.asks) > 0 && (m.approval.feedback || m.asks[0].request.Question != ""):
 			m.approval.editor.insert(msg.Content)
+		case len(m.asks) == 0 && m.details != nil && m.details.editing:
+			m.details.find.insert(strings.ReplaceAll(terminalText(msg.Content), "\n", " "))
+			m.details.hit, m.details.jump = 0, true
 		case len(m.asks) > 0 || m.details != nil || m.agents.focused:
 		case m.picker != nil:
 			m.picker.query.insert(strings.ReplaceAll(msg.Content, "\n", " "))
@@ -194,6 +254,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		default:
 			m.ed.insert(msg.Content)
 			m.refreshCompletions()
+			return m, m.indexFiles()
 		}
 	case tea.KeyPressMsg:
 		return m, m.key(msg)
@@ -264,6 +325,10 @@ func (m *model) key(msg tea.KeyPressMsg) tea.Cmd {
 	switch k {
 	case "ctrl+o":
 		m.openTools()
+	case "ctrl+r":
+		m.openHistory()
+	case "alt+t":
+		m.emit(event{kind: evCycleThinking})
 	case "ctrl+t":
 		text := m.reasoning
 		if text == "" {
@@ -296,15 +361,26 @@ func (m *model) key(msg tea.KeyPressMsg) tea.Cmd {
 		// Carry the run's handler with the submission so dispatch after
 		// cancellation cannot turn it into an idle prompt for the next run.
 		if m.emit(event{kind: evSubmit, text: line, handler: m.busy}) {
+			if !m.operating() && !strings.HasPrefix(strings.TrimSpace(line), "/diff") {
+				m.changed, m.failed = false, false
+			}
 			ed.take()
+			saveHistory(m.historyPath, ed.history)
 		}
 	case "alt+enter", "ctrl+j", "shift+enter":
 		ed.insert("\n")
+	case "shift+tab":
+		m.emit(event{kind: evTogglePlan})
 	case "tab":
+		if ed.empty() {
+			return nil
+		}
 		m.matches = complete(ed.value(), len(string(ed.buf[:ed.pos])), m.commandNames())
+		m.rankPaths()
 		if len(m.matches.choices) == 1 {
 			m.applyCompletion()
 		}
+		return m.indexFiles()
 	case "up", "ctrl+p":
 		if !ed.moveRow(-1, textWidth(m.editorPrompt()), m.w()) {
 			ed.histPrev()
@@ -318,13 +394,28 @@ func (m *model) key(msg tea.KeyPressMsg) tea.Cmd {
 	default:
 		ed.editKey(msg)
 		m.refreshCompletions()
+		return m.indexFiles()
 	}
 	return nil
 }
 
+var runningCommandSet = map[string]bool{
+	"/queue":  true,
+	"/goal":   true,
+	"/tokens": true,
+	"/token":  true,
+	"/status": true,
+	"/output": true,
+	"/help":   true,
+}
+
 func (m *model) commandNames() []string {
+	running := m.operating()
 	names := make([]string, 0, len(m.commands))
 	for _, command := range m.commands {
+		if running && !runningCommandSet[command.Name] {
+			continue
+		}
 		names = append(names, command.Name)
 	}
 	return names
@@ -333,22 +424,32 @@ func (m *model) commandNames() []string {
 func (m *model) refreshCompletions() {
 	m.matches = completion{}
 	value := m.ed.value()
-	if m.operating() {
-		return
-	}
-	if strings.HasPrefix(value, "/") && m.ed.pos == len(m.ed.buf) &&
-		strings.IndexFunc(value, unicode.IsSpace) < 0 {
-		for _, command := range m.commands {
-			if command.Name == value {
-				return
+	if strings.HasPrefix(value, "/") && m.ed.pos == len(m.ed.buf) {
+		if sp := strings.IndexFunc(value, unicode.IsSpace); sp < 0 {
+			for _, command := range m.commands {
+				if command.Name == value {
+					return
+				}
+			}
+			m.matches = complete(value, len(value), m.commandNames())
+			return
+		} else if !m.operating() {
+			if _, ok := commandArgs[value[:sp]]; ok {
+				if c := complete(value, len(value), nil); len(c.choices) > 0 {
+					arg := strings.TrimSpace(value[sp:])
+					if len(c.choices) == 1 && c.choices[0] == arg {
+						return
+					}
+					m.matches = c
+					return
+				}
 			}
 		}
-		m.matches = complete(value, len(value), m.commandNames())
-		return
 	}
 	// Auto-open @path completion once at least one character follows @.
 	cursor := len(string(m.ed.buf[:m.ed.pos]))
 	m.matches = fileCompletion(value, cursor, 1)
+	m.rankPaths()
 }
 
 func (ed *editor) editKey(msg tea.KeyPressMsg) {
@@ -473,59 +574,91 @@ func (m *model) borderColor() string {
 	return sgrBorder
 }
 
+// Reserve room for the permission and context before fitting optional fields.
 func (m *model) renderStatus(width int) string {
 	st := m.status
+	sep := m.st.paint(sgrBorderMuted, " · ")
+	mode := st.Permission
+	color := sgrCyan
+	switch {
+	case st.Plan:
+		mode, color = "Plan", sgrYellow
+		if st.Permission == "Read-only" {
+			mode = "Plan (read-only)"
+		}
+	case mode == "Ask approval":
+		mode = "Ask"
+	case mode == "Read-only":
+		color = sgrGreen
+	case mode == "Auto-approve":
+		color = "1;33"
+	}
 	var parts []string
-	add := func(text, color string) {
-		if text == "" {
+	if mode != "" {
+		parts = append(parts, m.st.paint(color, mode))
+	}
+	context := fmt.Sprintf("~%s tokens", textutil.FormatTokens(st.Tokens))
+	color = sgrMuted
+	if st.ContextSize > 0 {
+		pct := min(100, st.Tokens*100/st.ContextSize)
+		context = fmt.Sprintf("%d%% ctx", pct)
+		if pct >= 85 {
+			color = sgrRed
+		} else if pct >= 70 {
+			color = sgrYellow
+		}
+	}
+	context = m.st.paint(color, context)
+	left := width - textWidth(strings.Join(parts, sep)) - textWidth(context)
+	if len(parts) > 0 {
+		left -= 3
+	}
+	// Optional fields are omitted whole. Only long names may be shortened.
+	fit := func(value, color string, shorten bool) {
+		if value == "" {
 			return
 		}
-		if m.st.color && color != "" {
-			text = m.st.paint(color, text)
+		if shorten && left >= 11 {
+			value = truncate(value, left-3)
 		}
-		parts = append(parts, text)
-	}
-	if st.Plan {
-		add("Plan", sgrBold)
-	}
-	permColor := sgrMuted
-	switch st.Permission {
-	case "Auto-approve":
-		permColor = sgrYellow
-	case "Ask approval":
-		permColor = sgrCyan
-	case "Read-only":
-		permColor = sgrGreen
-	}
-	add(st.Permission, permColor)
-	add(st.Model, sgrBold)
-	if st.ContextSize > 0 {
-		pct := min(100, (st.Tokens*100)/st.ContextSize)
-		tokColor := sgrMuted
-		if pct >= 85 {
-			tokColor = sgrRed
-		} else if pct >= 70 {
-			tokColor = sgrYellow
+		if n := textWidth(value) + 3; n <= left {
+			parts = append(parts, m.st.paint(color, value))
+			left -= n
 		}
-		add(fmt.Sprintf("~%dk/%dk (%d%%)", st.Tokens/1000, st.ContextSize/1000, pct), tokColor)
-	} else {
-		add(fmt.Sprintf("~%dk tokens", st.Tokens/1000), sgrMuted)
 	}
-	if st.PromptTok > 0 || st.CompTok > 0 {
-		usage := fmt.Sprintf("↑%s ↓%s", textutil.FormatTokens(st.PromptTok), textutil.FormatTokens(st.CompTok))
-		if st.CachedTok > 0 {
-			usage += fmt.Sprintf(" CH%d%%", min(100, (st.CachedTok*100)/max(1, st.PromptTok)))
-		}
-		add(usage, sgrMuted)
+	if st.InputBudget > 0 && st.Tokens*10 >= st.InputBudget*9 {
+		fit("compact soon", sgrYellow, false)
 	}
+	fit(st.Model, sgrBold, true)
 	if st.Thinking != "" {
-		add("thinking "+st.Thinking, m.thinkingColor(st.Thinking))
+		fit(st.Thinking, m.thinkingColor(st.Thinking), false)
 	}
-	sep := " · "
-	if m.st.color {
-		sep = m.st.paint(sgrBorderMuted, sep)
+	if st.GitBranch != "" && left >= 6 {
+		branch := st.GitBranch
+		color = sgrMuted
+		if st.GitDirty {
+			branch = truncate(branch, left-4) + "*"
+			color = sgrYellow
+		}
+		fit(branch, color, true)
+	}
+	if left >= 0 {
+		parts = append(parts, context)
+	}
+	if st.HasCost && st.Cost > 0 {
+		fit(textutil.FormatUSD(st.Cost), sgrMuted, false)
 	}
 	return truncate(strings.Join(parts, sep), width)
+}
+
+func (m *model) command(choice string) *ui.Command {
+	name := strings.TrimSpace(choice)
+	for i := range m.commands {
+		if m.commands[i].Name == name {
+			return &m.commands[i]
+		}
+	}
+	return nil
 }
 
 func (m *model) renderCompletionRow(choice string, selected bool, width int) string {
@@ -534,48 +667,39 @@ func (m *model) renderCompletionRow(choice string, selected bool, width int) str
 		marker = "› "
 	}
 	raw := strings.TrimSpace(choice)
-	var cmd *ui.Command
-	for i := range m.commands {
-		if m.commands[i].Name == raw {
-			cmd = &m.commands[i]
-			break
+	label := marker + raw
+	if cmd := m.command(choice); cmd != nil {
+		label = m.st.paint(sgrBold, label)
+		if cmd.Description != "" {
+			label += m.st.paint(sgrMuted, "  "+terminalText(cmd.Description))
 		}
 	}
-	if !m.st.color {
-		label := raw
-		if cmd != nil {
-			label = strings.TrimSpace(raw+" "+cmd.Arguments) + "  " + terminalText(cmd.Description)
+	line := truncate(label, width)
+	if selected && m.st.color {
+		return m.st.highlightRow(ansi.Strip(line), width)
+	}
+	return line
+}
+
+func (m *model) idleHints(width int) string {
+	var hints [][2]string
+	if m.failed {
+		hints = append(hints, [2]string{"Ctrl+O", "inspect error"})
+	}
+	if m.changed {
+		hints = append(hints, [2]string{"/diff", "review"})
+		if !m.status.Plan && m.status.Permission != "Read-only" {
+			hints = append(hints, [2]string{"/undo", "restore"})
 		}
-		return truncate(marker+label, width)
 	}
-	if cmd == nil {
-		line := truncate(marker+raw, width)
-		if selected {
-			return m.st.highlightRow(line, width)
-		}
-		return line
+	if !m.changed && !m.failed {
+		hints = append(hints, [2]string{"/", "commands"}, [2]string{"@", "files"}, [2]string{"Ctrl+R", "history"})
 	}
-	name := raw
-	args := ""
-	if cmd.Arguments != "" {
-		args = " " + cmd.Arguments
+	if !m.failed {
+		hints = append(hints, [2]string{"Ctrl+O", "output"})
 	}
-	desc := ""
-	if cmd.Description != "" {
-		desc = "  " + terminalText(cmd.Description)
-	}
-	plain := marker + name + args + desc
-	if textWidth(plain) > width {
-		line := truncate(plain, width)
-		if selected {
-			return m.st.highlightRow(line, width)
-		}
-		return m.st.paint(sgrBold, truncate(marker+name+args, width))
-	}
-	if selected {
-		return m.st.highlightRow(plain, width)
-	}
-	return marker + m.st.paint(sgrBold, name) + m.st.paint(sgrDim, args) + m.st.paint(sgrMuted, desc)
+	hints = append(hints, [2]string{"Shift+Tab", "mode"})
+	return m.st.keyHints(width, "", hints...)
 }
 
 func (m *model) View() tea.View {
@@ -635,16 +759,22 @@ func (m *model) View() tea.View {
 		if len(ids) > 0 {
 			latest = m.activeTools[ids[len(ids)-1]]
 			label = "Running " + terminalText(latest.entry.Name)
+			elapsed = time.Since(latest.started).Seconds()
 			if len(ids) > 1 {
 				label += fmt.Sprintf(" +%d", len(ids)-1)
 			}
 		}
-		info := fmt.Sprintf("%s %s · %.1fs · Esc stop", frame, label, elapsed)
+		info := fmt.Sprintf("%s %s · %.1fs", frame, label, elapsed)
+		keys := [][2]string{{"Esc", "stop"}}
 		if m.busy != nil {
-			info += " · Enter steer · /queue follow-up"
+			keys = append(keys, [2]string{"Enter", "steer"}, [2]string{"/queue", "follow-up"})
 			topTitleColor = sgrSteer
 		}
-		topTitle = info
+		// Keep stop reachable even when a long tool name fills the title.
+		if width >= 20 {
+			info = truncate(info, width-15)
+		}
+		topTitle = (styler{}).keyHints(width-4, info, keys...)
 		if len(ids) == 1 {
 			if len(latest.tail) > 1 && (latest.entry.Name == "bash" || latest.entry.Name == "shell") {
 				for _, line := range latest.tail {
@@ -698,9 +828,19 @@ func (m *model) View() tea.View {
 			topTitle, topTitleColor = "!! shell (no context)", sgrMuted
 		} else if strings.HasPrefix(trimmed, "!") {
 			topTitle, topTitleColor = "! shell", sgrBash
+		} else if m.status.Plan {
+			topTitle, topTitleColor = "Plan mode · Shift+Tab next", sgrYellow
+		} else if m.status.Permission == "Auto-approve" {
+			topTitle, topTitleColor = "Auto-approve · Tools run without asking", "1;33"
 		}
 	}
 
+	syntax := ""
+	if len(m.matches.choices) > 0 {
+		if cmd := m.command(m.matches.choices[m.matches.selected]); cmd != nil && cmd.Arguments != "" {
+			syntax = cmd.Name + " " + cmd.Arguments
+		}
+	}
 	prompt := m.editorPrompt()
 	pw := textWidth(prompt)
 	edRows, cx, cy, start, total := m.ed.render(pw, width, max(1, height/3))
@@ -717,12 +857,20 @@ func (m *model) View() tea.View {
 		if rem := total - (start + len(edRows)); rem > 0 {
 			downHint = fmt.Sprintf("↓ %d more", rem)
 		}
-		botBorder = m.st.titledRule("", downHint, borderColor, borderColor, width)
+		botBorder = m.st.titledRule(syntax, downHint, borderColor, sgrMuted, width)
 	} else if m.operating() {
 		activity = append([]string{m.st.paint(topTitleColor, truncate(topTitle, width))}, activity...)
 	}
 
 	var footer []string
+	if syntax != "" && textWidth(syntax) > width-4 && width >= 32 && height >= 12 {
+		// Long usages get a continuation only while their command is selected.
+		lines := wrap(syntax, width-4)
+		botBorder = m.st.titledRule(lines[0], "", borderColor, sgrMuted, width)
+		for _, line := range lines[1:] {
+			footer = append(footer, m.st.paint(sgrMuted, "   "+line))
+		}
+	}
 	if len(m.agents.rows) > 0 {
 		running, failed, blocked := m.agents.counts()
 		summary := fmt.Sprintf("Ctrl+G Agents · %d running · %d finished", running, len(m.agents.rows)-running)
@@ -742,13 +890,7 @@ func (m *model) View() tea.View {
 	if total > len(edRows) {
 		footer = append(footer, m.st.paint(sgrMuted, truncate(fmt.Sprintf("Draft lines %d–%d of %d", start+1, start+len(edRows), total), width)))
 	} else if !m.operating() && m.ed.empty() && len(m.matches.choices) == 0 {
-		hints := [][2]string{{"/", "commands"}, {"Ctrl+O", "output"}}
-		if m.st.color && width >= 78 {
-			hints = append(hints, [2]string{"Ctrl+T", "thinking"}, [2]string{"Alt+Enter", "newline"}, [2]string{"↑↓", "history"})
-		} else if !m.st.color && width >= 65 {
-			hints = append(hints, [2]string{"Alt+Enter", "newline"}, [2]string{"↑↓", "history"})
-		}
-		footer = append(footer, m.st.keyHints(width, "", hints...))
+		footer = append(footer, m.idleHints(width))
 	}
 
 	borderRows := 0
@@ -774,7 +916,7 @@ func (m *model) View() tea.View {
 			rows = append(rows, m.renderCompletionRow(choice, first+i == m.matches.selected, width))
 		}
 		if showMore {
-			more := fmt.Sprintf("  ↑↓ (%d/%d)", m.matches.selected+1, len(m.matches.choices))
+			more := fmt.Sprintf("  ↑↓ %d/%d", m.matches.selected+1, len(m.matches.choices))
 			rows = append(rows, m.st.paint(sgrMuted, truncate(more, width)))
 		}
 	}

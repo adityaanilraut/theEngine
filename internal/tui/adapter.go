@@ -29,6 +29,8 @@ type eventKind int
 const (
 	evSubmit eventKind = iota
 	evInterrupt
+	evTogglePlan
+	evCycleThinking
 )
 
 // event is sent by the model to the adapter's dispatcher goroutine. The
@@ -53,13 +55,16 @@ type Adapter struct {
 	reason string     // unfinished reasoning line
 	md     mdState
 	answer bool
+	reads  readGroup
 
-	lines  chan string // submitted input while idle
-	events chan event  // model → dispatcher
+	inputs chan event // idle submissions and shortcuts, in order
+	events chan event // model → dispatcher
 
-	cbMu        sync.Mutex
-	onInterrupt func() bool
-	onForceQuit func()
+	cbMu            sync.Mutex
+	onInterrupt     func() bool
+	onForceQuit     func()
+	onTogglePlan    func()
+	onCycleThinking func()
 
 	done      chan struct{} // closed when the program has exited
 	closeOnce sync.Once
@@ -70,7 +75,7 @@ var _ ui.Frontend = (*Adapter)(nil)
 func newAdapter(color bool) *Adapter {
 	return &Adapter{
 		st:     styler{color: color},
-		lines:  make(chan string, 16),
+		inputs: make(chan event, 16),
 		events: make(chan event, 64),
 		done:   make(chan struct{}),
 	}
@@ -85,6 +90,13 @@ func (a *Adapter) Bind(interrupt func() bool, forceQuit func(), commands []ui.Co
 	a.onInterrupt, a.onForceQuit = interrupt, forceQuit
 	a.cbMu.Unlock()
 	a.send(commandsMsg(commands))
+}
+
+// SetShortcuts binds idle actions handled by the app input loop.
+func (a *Adapter) SetShortcuts(mode, thinking func()) {
+	a.cbMu.Lock()
+	a.onTogglePlan, a.onCycleThinking = mode, thinking
+	a.cbMu.Unlock()
 }
 
 func (a *Adapter) exited() bool {
@@ -149,6 +161,7 @@ func (a *Adapter) Text(s string) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.flushReadsLocked()
 	a.flushReasonLocked()
 	if !a.answer {
 		a.println("\n" + a.st.paint(sgrBold, "Assistant"))
@@ -177,6 +190,7 @@ func (a *Adapter) Reasoning(s string) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.flushReadsLocked()
 	if a.flushTextLocked() {
 		a.sendPartialLocked()
 	}
@@ -187,6 +201,7 @@ func (a *Adapter) Reasoning(s string) {
 }
 
 func (a *Adapter) flushPartialsLocked() {
+	a.flushReadsLocked()
 	t := a.flushTextLocked()
 	r := a.flushReasonLocked()
 	if t || r {
@@ -280,8 +295,19 @@ func (a *Adapter) InputUntil(prompt string, until time.Time) (string, bool, bool
 	}
 	a.send(promptMsg(prompt))
 	select {
-	case line := <-a.lines:
-		return line, true, false
+	case ev := <-a.inputs:
+		// Run shortcuts on the app loop so they cannot race a turn or a
+		// session change. Empty input makes the loop recheck schedules.
+		a.cbMu.Lock()
+		mode, thinking := a.onTogglePlan, a.onCycleThinking
+		a.cbMu.Unlock()
+		switch {
+		case ev.kind == evTogglePlan && mode != nil:
+			mode()
+		case ev.kind == evCycleThinking && thinking != nil:
+			thinking()
+		}
+		return ev.text, true, false
 	case <-alarm:
 		return "", true, true
 	case <-a.done:
@@ -311,12 +337,15 @@ func (a *Adapter) Ask(ctx context.Context, request permissions.Request) (string,
 		case "y":
 			shown = "Allowed once"
 		case "a":
-			shown = "Allowed until exit"
+			shown = "Allowed " + textutil.OneLine(request.ApprovalScope(), 120) + " until exit"
 		case "n", "":
 		default:
 			shown = "Denied with feedback"
 		}
-		a.println(a.st.paint(sgrYellow, shown+" · "+textutil.OneLine(request.Tool, 80)))
+		if ans != "a" {
+			shown += " · " + textutil.OneLine(request.Tool, 80)
+		}
+		a.println(a.st.paint(sgrYellow, shown))
 		a.mu.Unlock()
 		return ans, nil
 	case <-ctx.Done():
@@ -369,6 +398,8 @@ func (a *Adapter) dispatch() {
 				a.submit(ev.text, ev.handler)
 			case evInterrupt:
 				a.interrupt()
+			case evTogglePlan, evCycleThinking:
+				a.enqueue(ev)
 			}
 		}
 	}
@@ -380,8 +411,12 @@ func (a *Adapter) submit(line string, handler func(string)) {
 		return
 	}
 	a.echo(defaultPrompt, line)
+	a.enqueue(event{kind: evSubmit, text: line})
+}
+
+func (a *Adapter) enqueue(ev event) {
 	select {
-	case a.lines <- line:
+	case a.inputs <- ev:
 	case <-a.done:
 	}
 }

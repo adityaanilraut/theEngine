@@ -13,6 +13,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/adityaanilraut/theEngine/internal/agent"
 	"github.com/adityaanilraut/theEngine/internal/permissions"
 )
 
@@ -245,5 +246,56 @@ func TestInterruptCancelsTurn(t *testing.T) {
 		if _, ok := m.(tea.QuitMsg); ok {
 			t.Fatal("should not quit while a turn was cancelled")
 		}
+	}
+}
+
+func TestIdleShortcutsRunInInputOrder(t *testing.T) {
+	a, _ := newTestAdapter()
+	var calls []string
+	a.SetShortcuts(
+		func() { calls = append(calls, "mode") },
+		func() { calls = append(calls, "thinking") },
+	)
+	go a.dispatch()
+	defer close(a.done)
+	a.events <- event{kind: evTogglePlan}
+	a.events <- event{kind: evSubmit, text: "hello"}
+	a.events <- event{kind: evCycleThinking}
+	for i, want := range []string{"", "hello", ""} {
+		line, open, due := a.InputUntil(defaultPrompt, time.Now().Add(time.Second))
+		if !open || due || line != want {
+			t.Fatalf("input %d got %q, open=%v due=%v", i, line, open, due)
+		}
+		if i == 1 && !slices.Equal(calls, []string{"mode"}) {
+			t.Fatalf("shortcuts before submission = %v", calls)
+		}
+	}
+	if !slices.Equal(calls, []string{"mode", "thinking"}) {
+		t.Fatalf("shortcut order = %v", calls)
+	}
+}
+
+func TestConsecutiveReadsPreserveInspectorAndOrder(t *testing.T) {
+	a, f := newTestAdapter()
+	for i, path := range []string{"a.go", "b.go", "a.go"} {
+		entry := agent.NewToolActivity("read_file", path)
+		a.ToolActivity(entry)
+		entry.State, entry.Output, entry.Duration = agent.ToolDone, fmt.Sprint(i), time.Millisecond
+		a.ToolActivity(entry)
+	}
+	a.ToolActivity(agent.ToolActivity{Name: "bash", State: agent.ToolFailed, Output: "ok a\nok b\nok c\n--- FAIL: TestAdd\nmath_test.go:90: expected 5\nFAIL\nerror: exit status 1"})
+	a.ToolActivity(agent.ToolActivity{Name: "read", Target: "c.go", State: agent.ToolDone})
+	a.EndTurn()
+	lines := f.lines()
+	if len(lines) != 7 || !strings.Contains(lines[0], "Read 2 files · 3ms") || !strings.Contains(lines[2], "TestAdd") || !strings.Contains(lines[3], "expected 5") || !strings.Contains(lines[6], "Read c.go") {
+		t.Fatal(lines)
+	}
+	m := newModel(a, false)
+	for _, msg := range f.msgs {
+		m.Update(msg)
+	}
+	m.openTools()
+	if len(m.picker.items) != 5 || m.picker.items[2].tool.Output != "2" {
+		t.Fatal(m.picker.items)
 	}
 }

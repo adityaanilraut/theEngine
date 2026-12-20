@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,10 +25,11 @@ type Client struct {
 	MaxRetries int
 	HTTP       *http.Client
 
-	mu               sync.Mutex
-	toolCompat       map[string]toolReasoning
-	noStreamOpts     bool // server rejects stream_options
-	noPromptCacheKey bool // server rejects prompt_cache_key
+	mu                 sync.Mutex
+	toolCompat         map[string]toolReasoning
+	noStreamOpts       bool // server rejects stream_options
+	noPromptCacheKey   bool // server rejects prompt_cache_key
+	noEncryptedInclude bool // server rejects include=["reasoning.encrypted_content"]
 }
 
 type retryCallbackKey struct{}
@@ -89,11 +93,27 @@ func (e *apiError) Error() string { return fmt.Sprintf("API error %d: %s", e.sta
 // ErrorSummary is the short message for an interactive model request failure.
 // The original error retains the response body for diagnostic logs.
 func ErrorSummary(err error) (string, bool) {
+	if IsContextOverflow(err) {
+		return "Context too large. Reduce attachments or start a shorter prompt with /new.", true
+	}
+	if request, ok := errors.AsType[*url.Error](err); ok {
+		if request.Timeout() {
+			return "Model endpoint timed out. Check connectivity and retry.", true
+		}
+		if _, ok := errors.AsType[*net.DNSError](err); ok {
+			return "Cannot resolve the model host. Check the endpoint URL and DNS.", true
+		}
+		if _, ok := errors.AsType[*net.OpError](err); ok {
+			return "Cannot connect to the model endpoint. Check the URL, network and provider availability.", true
+		}
+	}
 	e, ok := errors.AsType[*apiError](err)
 	if !ok {
 		return "", false
 	}
 	switch e.status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return fmt.Sprintf("Model rejected the request (HTTP %d). Check model settings and supported options. Use -log for details.", e.status), true
 	case http.StatusUnauthorized:
 		return "Authentication failed (HTTP 401). Check the API key for your model endpoint.", true
 	case http.StatusForbidden:
@@ -179,7 +199,8 @@ func (c *Client) ChatStream(ctx context.Context, chat ChatRequest, onText, onRea
 
 type modelRequest struct {
 	ChatRequest
-	path string
+	path             string
+	includeEncrypted bool
 }
 
 // A Chat Completions provider may advertise one or both alternatives.
@@ -203,7 +224,7 @@ func (req *modelRequest) routeTools(compat toolReasoning) bool {
 
 func (req modelRequest) body() ([]byte, error) {
 	if req.path == "/responses" {
-		return responsesBody(req.ChatRequest)
+		return responsesBody(req.ChatRequest, req.includeEncrypted)
 	}
 	return json.Marshal(req.ChatRequest)
 }
@@ -211,6 +232,7 @@ func (req modelRequest) body() ([]byte, error) {
 func (c *Client) applyCompat(req *modelRequest) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	req.includeEncrypted = !c.noEncryptedInclude
 	if c.noPromptCacheKey {
 		req.PromptCacheKey = ""
 	}
@@ -243,6 +265,10 @@ func (c *Client) downgradeCompat(req *modelRequest, body string) bool {
 		c.noPromptCacheKey = true
 		req.PromptCacheKey = ""
 		return true
+	case req.path == "/responses" && req.includeEncrypted && strings.Contains(body, "include"):
+		c.noEncryptedInclude = true
+		req.includeEncrypted = false
+		return true
 	case req.path == "/chat/completions" && len(req.Tools) > 0 && req.ReasoningEffort != "none" && strings.Contains(body, "reasoning_effort"):
 		compat := toolReasoning{
 			allowNone:    strings.Contains(body, "none"),
@@ -260,13 +286,8 @@ func (c *Client) downgradeCompat(req *modelRequest, body string) bool {
 	return false
 }
 
-func (c *Client) try(ctx context.Context, path string, body []byte, onText, onReasoning func(string)) (Message, Usage, error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.BaseURL, "/")+path, bytes.NewReader(body))
-	if err != nil {
-		return Message{}, Usage{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
+// do returns an open response on success. The caller closes its body.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
@@ -276,15 +297,32 @@ func (c *Client) try(ctx context.Context, path string, body []byte, onText, onRe
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, &apiError{
+			status:     resp.StatusCode,
+			body:       strings.TrimSpace(string(b)),
+			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		}
+	}
+	return resp, nil
+}
+
+func (c *Client) try(ctx context.Context, path string, body []byte, onText, onReasoning func(string)) (Message, Usage, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.BaseURL, "/")+path, bytes.NewReader(body))
+	if err != nil {
+		return Message{}, Usage{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := c.do(req)
+	if err != nil {
 		return Message{}, Usage{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		e := &apiError{status: resp.StatusCode, body: strings.TrimSpace(string(b))}
-		e.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
-		return Message{}, Usage{}, e
-	}
 	start, _ := ctx.Value(toolStartKey{}).(func())
 	isJSON := strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "application/json")
 	if path == "/responses" {
@@ -294,6 +332,36 @@ func (c *Client) try(ctx context.Context, path string, body []byte, onText, onRe
 		return readJSONResponse(resp.Body, onText, onReasoning, start)
 	}
 	return readStreamProgress(resp.Body, onText, onReasoning, start)
+}
+
+// ListModels queries the OpenAI-compatible GET /models endpoint and returns
+// sorted, unique model IDs.
+func (c *Client) ListModels(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(c.BaseURL, "/")+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(payload.Data))
+	for _, m := range payload.Data {
+		if id := strings.TrimSpace(m.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids), nil
 }
 
 // parseRetryAfter accepts both forms of the header: seconds or an HTTP date.

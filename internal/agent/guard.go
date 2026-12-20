@@ -208,7 +208,7 @@ func CheckUnverifiedEdits() StopCheck {
 			return "", nil
 		}
 		nudgedTurn, nudgedAtCalls = state.Turn, state.ToolCalls
-		return fmt.Sprintf("You modified %s without running any test, build, or verification command afterward. Verify your changes before concluding, or explain why verification is not applicable.",
+		return fmt.Sprintf("You modified %s without running any test, build, or verification command afterward. Run focused checks for the changed files before the broader suite, or explain why verification is not applicable.",
 			strings.Join(state.EditedFiles, ", ")), nil
 	}
 }

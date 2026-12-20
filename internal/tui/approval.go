@@ -17,6 +17,8 @@ type approvalState struct {
 	scroll   int
 	width    int
 	details  []string
+	raw      bool
+	command  string
 }
 
 func (m *model) answer(answer string) {
@@ -70,6 +72,11 @@ func (m *model) approvalKey(msg tea.KeyPressMsg) {
 	switch key {
 	case "esc":
 		m.answer("n")
+	case "d":
+		if m.asks[0].request.Tool == "bash" {
+			a.raw = !a.raw
+			a.width, a.scroll = 0, 0
+		}
 	case "y", "n", "a":
 		a.choice = key
 	case "f":
@@ -107,7 +114,9 @@ func (m *model) styleApprovalDetails(line string) string {
 	}
 	trimmed := strings.TrimSpace(line)
 	switch {
-	case strings.HasPrefix(trimmed, "Edit "), strings.HasPrefix(trimmed, "Create "),
+	case strings.HasPrefix(trimmed, "$ "):
+		return m.st.paint(sgrBash, line)
+	case strings.HasPrefix(trimmed, "Modify "), strings.HasPrefix(trimmed, "Edit "), strings.HasPrefix(trimmed, "Create "),
 		strings.HasPrefix(trimmed, "+ "), strings.HasPrefix(trimmed, "- "),
 		strings.HasPrefix(trimmed, "@@"), strings.HasPrefix(trimmed, "... (+"):
 		return m.st.paintDiffLine(line)
@@ -134,6 +143,10 @@ func (m *model) approvalActions(width int, choiceKey string) []string {
 		{"a", "Allow until exit", sgrYellow},
 		{"f", "Feedback", sgrCyan},
 	}
+	scope := textutil.OneLine(m.asks[0].request.ApprovalScope(), width)
+	if textWidth(scope)+36 <= width && choiceKey != "a" {
+		labels[2][1] = "Allow " + scope + " until exit"
+	}
 	if compact {
 		labels[0][1], labels[1][1], labels[2][1], labels[3][1] = "once", "deny", "until exit", "feedback"
 	}
@@ -147,7 +160,7 @@ func (m *model) approvalActions(width int, choiceKey string) []string {
 			return plain
 		}
 		if choiceKey == key {
-			return m.st.paint(sgrSelectBg, " "+plain+" ")
+			return m.st.paint(sgrSelectBg, plain)
 		}
 		if compact {
 			return m.st.paint(color, key) + " " + label
@@ -231,12 +244,25 @@ func (m *model) approvalView() tea.View {
 		return v
 	}
 
+	request := m.asks[0].request
 	if a.width != width {
 		a.width = width
-		a.details = wrapWords(terminalText(m.asks[0].request.Details()), width)
+		a.command = request.CommandPreview()
+		if a.command != "" && !a.raw {
+			a.details = wrap(terminalText(a.command), width)
+		} else {
+			a.details = wrap(terminalText(request.Details()), width)
+		}
 	}
 	actions := m.approvalActions(width, a.choice)
-	choice := "Esc deny · ↑↓ inspect"
+	choice := "Esc deny"
+	if a.command != "" {
+		if a.raw {
+			choice += " · d command"
+		} else {
+			choice += " · d full arguments"
+		}
+	}
 	choiceColor := sgrMuted
 	switch a.choice {
 	case "y":
@@ -244,15 +270,18 @@ func (m *model) approvalView() tea.View {
 	case "n":
 		choice, choiceColor = "Enter to deny", sgrRed
 	case "a":
-		choice, choiceColor = "Enter to allow this tool until exit", sgrYellow
+		choice, choiceColor = "Enter allows "+terminalText(request.ApprovalScope())+" until exit", sgrYellow
 	}
-	controls := append(actions, m.st.paint(choiceColor, truncate(choice, width)))
-	if height <= 3 {
+	controls := actions
+	for _, line := range wrapWords(choice, width) {
+		controls = append(controls, m.st.paint(choiceColor, line))
+	}
+	if height <= 3 || height < len(controls)+2 {
 		if a.choice == "" {
 			choice = "y/n/a/f · ↑↓ inspect · Esc deny"
 		}
 		controls = []string{m.st.paint(choiceColor, truncate(choice, width))}
-	} else if !m.st.color {
+	} else {
 		for i := range controls {
 			controls[i] = truncate(controls[i], width)
 		}
@@ -274,7 +303,7 @@ func (m *model) approvalView() tea.View {
 		a.scroll = min(max(0, a.scroll), len(a.details)-budget)
 		last := a.scroll + budget
 		if height > len(rows)+len(controls)+bottomRule+budget {
-			rows = append(rows, m.st.paint(sgrMuted, truncate(fmt.Sprintf("Arguments %d–%d of %d · ↑↓ scroll", a.scroll+1, last, len(a.details)), width)))
+			rows = append(rows, m.st.paint(sgrMuted, truncate(fmt.Sprintf("Lines %d–%d of %d · ↑↓ scroll", a.scroll+1, last, len(a.details)), width)))
 		}
 		for _, line := range a.details[a.scroll:last] {
 			rows = append(rows, m.styleApprovalDetails(line))

@@ -135,7 +135,7 @@ func TestResponsesHistoryFromChat(t *testing.T) {
 		Message{Role: "assistant", Content: "ok"},
 		Message{Role: "user", Content: "next"},
 	)
-	body, err := responsesBody(req)
+	body, err := responsesBody(req, true)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,7 @@ func TestLoad(t *testing.T) {
 	t.Setenv("THEENGINE_MODEL", "")
 	t.Chdir(t.TempDir())
 	cfg, err := LoadWithTrust(nil)
-	if err != nil || cfg.Model != DefaultModel || cfg.Permission != "ask" {
+	if err != nil || cfg.Model != DefaultModel || cfg.ContextWindow != 300000 || cfg.Permission != "ask" {
 		t.Fatalf("defaults: %+v %v", cfg, err)
 	}
 	os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"model":"m1","permission":"ask"}`), 0o644)

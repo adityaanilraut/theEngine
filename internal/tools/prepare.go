@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 )
@@ -24,6 +25,7 @@ type PreparedCall struct {
 	workspace  *Workspace
 	path       string
 	Resolved   string
+	Versions   *ReadVersions
 }
 
 func (c *PreparedCall) Run(ctx context.Context) (string, error) {
@@ -37,7 +39,26 @@ func (c *PreparedCall) Run(ctx context.Context) (string, error) {
 		return "", errors.New("file change requires staging")
 	}
 	if c.change != nil {
-		return c.workspace.commit(ctx, c.change)
+		out, err := c.workspace.commit(ctx, c.change)
+		if err == nil && c.Versions != nil {
+			if info, statErr := os.Stat(c.path); statErr == nil {
+				c.Versions.files.Store(c.path, info)
+			} else {
+				c.Versions.files.Delete(c.path)
+			}
+		}
+		return out, err
+	}
+	if c.Versions != nil && c.path != "" {
+		info, err := os.Stat(c.path)
+		if err != nil {
+			return "", err
+		}
+		out, err := c.Tool.Run(ctx, c.Args)
+		if err == nil {
+			c.Versions.files.Store(c.path, info)
+		}
+		return out, err
 	}
 	return c.Tool.Run(ctx, c.Args)
 }
@@ -60,7 +81,11 @@ func (t *Tool) Prepare(raw json.RawMessage) (*PreparedCall, error) {
 		// A child can run writes unless explicitly restricted. Its own
 		// permissions are enforced on each child tool invocation.
 		readOnly, _ := args["readonly"].(bool)
-		call.Concurrent, call.MayWrite = readOnly, !readOnly
+		isolated, _ := args["isolate"].(bool)
+		call.Concurrent, call.MayWrite = readOnly, !readOnly && !isolated
+	case "lsp":
+		// Each query starts a language server. Bound concurrent indexing work.
+		call.Concurrent = false
 	case "create_goal", "get_goal", "set_goal_budget", "update_goal",
 		"cron_create", "cron_list", "cron_delete", "todo_write",
 		"job_kill", "job_output",

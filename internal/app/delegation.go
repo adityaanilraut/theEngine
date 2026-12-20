@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 
 type delegation struct {
 	Description, Prompt, Model, Profile, Resume string
+	Isolate                                     bool
 	ReadOnly, Background                        bool
 	MaxSteps                                    int `json:"max_steps"`
 }
@@ -51,6 +53,7 @@ func (app *App) taskTool(log func(string)) *tools.Tool {
 			"resume":      tools.Param("string", "Agent ID from this parent session; inherits profile and model"),
 			"model":       tools.Param("string", "Optional model override (omit when resuming)"),
 			"max_steps":   tools.Param("integer", "Optional hard step limit. Omit to use the configured limit (research: 25, others: default 200). Do not pass small limits like 4-5."),
+			"isolate":     tools.Param("boolean", "Use a separate Git worktree from committed HEAD for edits. User reviews and applies with /worktrees. Combine with background for parallel edits."),
 			"background":  tools.Param("boolean", "Run asynchronously"),
 		}),
 		Run: tools.Typed(func(ctx context.Context, in delegation) (string, error) { return app.delegate(ctx, in, log) }),
@@ -110,6 +113,11 @@ func (app *App) delegate(ctx context.Context, in delegation, log func(string)) (
 		Tools:    profile.Tools,
 	})
 	sub.Messages[0].Content += "\n# Agent profile " + name + "\n" + profile.Instructions
+	policy := app.cfg.Sandbox
+	policy.Root, _ = os.Getwd()
+	if in.Isolate && (ro || app.sess == nil || app.sess.PlanMode || child != nil && child.WorktreeBase == "") {
+		return "", errors.New("isolation requires a new writable child")
+	}
 	id := ""
 	if app.sess != nil {
 		if child == nil {
@@ -119,6 +127,24 @@ func (app *App) delegate(ctx context.Context, in delegation, log func(string)) (
 		id = child.ID
 		if err := child.Acquire(); err != nil {
 			return "", err
+		}
+		isolated := in.Isolate || child.WorktreeBase != ""
+		if isolated {
+			if child.WorktreeBase == "" {
+				args, _ := json.Marshal(in)
+				request := &tools.PreparedCall{Tool: &tools.Tool{Name: "worktree"}, Args: args, Target: in.Description, Preview: "Create a detached Git worktree at HEAD for the delegated task"}
+				if err := app.perm.Authorize(ctx, request, ""); err != nil {
+					child.Release()
+					return "", err
+				}
+			}
+			dir, err := app.isolate(child, sub)
+			if err != nil {
+				child.Release()
+				return "", err
+			}
+			policy.Root = dir
+			sub.Tools = slices.DeleteFunc(sub.Tools, func(t *tools.Tool) bool { return strings.HasPrefix(t.Name, "mcp__") || t.Name == "tool_search" })
 		}
 		if len(child.Messages) > 0 {
 			sub.Messages = append(sub.Messages, child.Messages[1:]...)
@@ -131,7 +157,7 @@ func (app *App) delegate(ctx context.Context, in delegation, log func(string)) (
 			child.History = slices.Clone(sub.Messages)
 		}
 		sub.Journal = app.journal
-		if in.Background {
+		if in.Background || isolated {
 			sub.Journal = func(e agent.ToolActivity) error { return recordActivity(child, e) }
 			if !ro && len(app.cfg.Verify) > 0 {
 				sub.Verify = app.verifyCheck(subLog)
@@ -168,8 +194,14 @@ func (app *App) delegate(ctx context.Context, in delegation, log func(string)) (
 				}
 			}
 		}
-		report, err := sub.Run(scope, in.Prompt)
-		result := sub.ReportTask(scope, err)
+		report, err := sub.Run(policy.Context(scope), in.Prompt)
+		var result agent.TaskResult
+		if child != nil && child.WorktreeBase != "" {
+			result = sub.ReportIsolatedTask(scope, err)
+			report += "\nIsolated changes are pending user review with /worktrees diff " + id
+		} else {
+			result = sub.ReportTask(scope, err)
+		}
 		if child != nil {
 			child.LastOutcome = string(result.Outcome)
 			err = errors.Join(err, sub.Checkpoint(nil))

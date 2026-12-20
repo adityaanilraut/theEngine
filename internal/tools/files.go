@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/adityaanilraut/theEngine/internal/protect"
 	"github.com/adityaanilraut/theEngine/internal/textutil"
 )
 
@@ -61,11 +62,11 @@ const (
 func readFile(directoryHint string) *Tool {
 	return &Tool{
 		Name:        "read_file",
-		Description: "Read a file (text or image: PNG, JPEG, GIF, WebP). Text output lines are prefixed with their line numbers; use offset and limit for large text files.",
+		Description: "Read a text or image file. Text lines are numbered; use offset/limit for large files.",
 		Params: Object([]string{"path"}, map[string]any{
 			"path":   Param("string", "File path"),
-			"offset": Param("integer", "1-based line number to start at"),
-			"limit":  Param("integer", "Maximum number of lines (default 2000)"),
+			"offset": Param("integer", "1-based start line"),
+			"limit":  Param("integer", "Max lines (default 2000)"),
 		}),
 		MainArgKey: "path",
 		ReadOnly:   true,
@@ -242,7 +243,7 @@ func WriteFileAtomic(path string, data []byte, defaultPerm os.FileMode, syncData
 func writeFile() *Tool {
 	return checkedFileTool(&Tool{
 		Name:        "write_file",
-		Description: "Create or overwrite a file atomically with the given content. Parent directories are created as needed.",
+		Description: "Create or overwrite a file atomically.",
 		Params: Object([]string{"path", "content"}, map[string]any{
 			"path":    Param("string", "File path"),
 			"content": Param("string", "Full file content"),
@@ -300,19 +301,19 @@ func validateEditStrings(op map[string]any) error {
 func editFile() *Tool {
 	return checkedFileTool(&Tool{
 		Name:        "edit_file",
-		Description: "Replace exact text in a file atomically. Provide either old_string/new_string for a single edit or edits for multiple sequential edits (all-or-nothing). Each old_string must match exactly once unless replace_all is true.",
+		Description: "Replace exact text in a file atomically. Use old_string/new_string for one edit, or edits: [{old_string, new_string}] to batch multiple disjoint edits in one call. Each old_string must match once unless replace_all is true.",
 		Params: Object([]string{"path"}, map[string]any{
 			"path":        Param("string", "File path"),
-			"old_string":  Param("string", "Exact text to replace (for a single edit)"),
-			"new_string":  Param("string", "Replacement text (for a single edit)"),
-			"replace_all": Param("boolean", "Replace every occurrence (for a single edit)"),
+			"old_string":  Param("string", "Exact text to replace (single edit)"),
+			"new_string":  Param("string", "Replacement text (single edit)"),
+			"replace_all": Param("boolean", "Replace all occurrences"),
 			"edits": map[string]any{
 				"type":        "array",
-				"description": "List of sequential edits to apply atomically (cannot be combined with old_string/new_string)",
+				"description": "Batch of sequential edits applied atomically (do not combine with old_string/new_string)",
 				"items": Object([]string{"old_string", "new_string"}, map[string]any{
 					"old_string":  Param("string", "Exact text to replace"),
 					"new_string":  Param("string", "Replacement text"),
-					"replace_all": Param("boolean", "Replace every occurrence"),
+					"replace_all": Param("boolean", "Replace all occurrences"),
 				}),
 			},
 		}),
@@ -387,17 +388,7 @@ func compactDiffLines(before, after string, maxLines int) []string {
 	if before == after || maxLines <= 0 {
 		return nil
 	}
-	oldLines := strings.Split(strings.ReplaceAll(before, "\r\n", "\n"), "\n")
-	newLines := strings.Split(strings.ReplaceAll(after, "\r\n", "\n"), "\n")
-	prefix := 0
-	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
-		prefix++
-	}
-	oldEnd, newEnd := len(oldLines), len(newLines)
-	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
-		oldEnd--
-		newEnd--
-	}
+	oldLines, newLines, prefix, oldEnd, newEnd := diffBounds(before, after)
 	var out []string
 	ctxStart := max(prefix-1, 0)
 	for i := ctxStart; i < prefix; i++ {
@@ -420,6 +411,32 @@ func compactDiffLines(before, after string, maxLines int) []string {
 	return out
 }
 
+func diffBounds(before, after string) (oldLines, newLines []string, prefix, oldEnd, newEnd int) {
+	if before != "" {
+		oldLines = strings.Split(strings.ReplaceAll(before, "\r\n", "\n"), "\n")
+	}
+	if after != "" {
+		newLines = strings.Split(strings.ReplaceAll(after, "\r\n", "\n"), "\n")
+	}
+	if before == "" || after == "" {
+		if strings.HasSuffix(before, "\n") {
+			oldLines = oldLines[:len(oldLines)-1]
+		}
+		if strings.HasSuffix(after, "\n") {
+			newLines = newLines[:len(newLines)-1]
+		}
+	}
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	oldEnd, newEnd = len(oldLines), len(newLines)
+	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+	return
+}
+
 func listDir() *Tool {
 	return &Tool{
 		Name:        "list_dir",
@@ -434,7 +451,11 @@ func listDir() *Tool {
 				return "", err
 			}
 			var b strings.Builder
+			blocked := ignorePaths(protect.From(ctx).Root)
 			for i, e := range entries {
+				if protect.Sensitive(e.Name()) || blocked(filepath.Join(dir, e.Name()), e.IsDir()) {
+					continue
+				}
 				if i == 1000 {
 					fmt.Fprintf(&b, "... %d more entries\n", len(entries)-i)
 					break

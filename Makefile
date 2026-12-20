@@ -1,4 +1,4 @@
-VERSION ?= $(or $(shell git describe --tags --exact-match 2>/dev/null | sed 's/^v//'),0.1.0)
+VERSION ?= $(or $(shell git describe --tags --exact-match 2>/dev/null | sed 's/^v//'),0.2.0)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 PKG := ./cmd/theengine
 PLATFORMS := darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64

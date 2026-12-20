@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -72,7 +73,61 @@ func (a *Agent) emit(event Event) {
 }
 
 // Stats returns cumulative token usage recorded by this agent.
-func (a *Agent) Stats() UsageStats { return a.stats }
+func (a *Agent) Stats() UsageStats {
+	a.statsMu.Lock()
+	defer a.statsMu.Unlock()
+	return a.stats
+}
+
+// RestoreStats seeds cumulative usage stats (for example when resuming a session).
+func (a *Agent) RestoreStats(s UsageStats) {
+	a.statsMu.Lock()
+	a.stats = s
+	a.statsMu.Unlock()
+}
+
+// Snapshot returns race-free usage stats, estimated context tokens, and
+// message count safe to read from another goroutine during a running turn.
+func (a *Agent) Snapshot() (stats UsageStats, tokens, msgs int) {
+	a.statsMu.Lock()
+	defer a.statsMu.Unlock()
+	return a.stats, a.snapTokens, a.snapMsgs
+}
+
+func (a *Agent) recordUsage(u llm.Usage) {
+	a.statsMu.Lock()
+	defer a.statsMu.Unlock()
+	a.stats.Steps++
+	a.stats.PromptTokens += u.PromptTokens
+	a.stats.CachedTokens += u.CachedTokens()
+	a.stats.CompletionTokens += u.CompletionTokens
+	a.stats.ReasoningTokens += u.ReasoningTokens()
+	if u.Cost > 0 {
+		a.stats.Cost += u.Cost
+		a.stats.HasCost = true
+	} else if u.PromptTokens > 0 || u.CompletionTokens > 0 {
+		// Published snapshots must remain immutable during concurrent /tokens calls.
+		counts := maps.Clone(a.stats.Unpriced)
+		if counts == nil {
+			counts = make(map[string]llm.TokenCounts)
+		}
+		c := counts[a.Model]
+		c.Input += u.PromptTokens
+		c.Cached += u.CachedTokens()
+		c.Output += u.CompletionTokens
+		counts[a.Model] = c
+		a.stats.Unpriced = counts
+	}
+}
+
+func (a *Agent) updateSnapshot() {
+	tokens := a.Tokens()
+	msgs := len(a.Messages)
+	a.statsMu.Lock()
+	a.snapTokens = tokens
+	a.snapMsgs = msgs
+	a.statsMu.Unlock()
+}
 
 // Run sends a user message and returns the final answer after the run settles.
 func (a *Agent) Run(ctx context.Context, input string) (string, error) {
@@ -99,7 +154,7 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 	a.effects = Effects{}
 	checkpoint := a.Messages
 	savedUsage, savedUsageAt := a.usage, a.usageAt
-	start, prior := time.Now(), a.stats
+	start, prior := time.Now(), a.Stats()
 	var picked []queuedInput
 	defer func() {
 		a.queueMu.Lock()
@@ -121,12 +176,15 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 			a.Messages = checkpoint
 			a.usage, a.usageAt = savedUsage, savedUsageAt
 		}
-		if a.Verbose && a.stats.Steps > prior.Steps {
+		a.updateSnapshot()
+		cur := a.Stats()
+		if a.Verbose && cur.Steps > prior.Steps {
 			a.log(formatTurnSummary(UsageStats{
-				Steps:            a.stats.Steps - prior.Steps,
-				PromptTokens:     a.stats.PromptTokens - prior.PromptTokens,
-				CachedTokens:     a.stats.CachedTokens - prior.CachedTokens,
-				CompletionTokens: a.stats.CompletionTokens - prior.CompletionTokens,
+				Steps:            cur.Steps - prior.Steps,
+				PromptTokens:     cur.PromptTokens - prior.PromptTokens,
+				CachedTokens:     cur.CachedTokens - prior.CachedTokens,
+				CompletionTokens: cur.CompletionTokens - prior.CompletionTokens,
+				ReasoningTokens:  cur.ReasoningTokens - prior.ReasoningTokens,
 			}, time.Since(start)))
 		}
 		a.emit(Event{Kind: RunEnd, Text: answer, Err: runErr, Outcome: outcomeFor(runErr)})
@@ -143,6 +201,7 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 	prompt := llm.Message{Role: "user", Content: input, Images: images}
 	pins := contextPins{prompt: prompt, at: len(a.Messages)}
 	a.Messages = append(a.Messages, prompt)
+	a.updateSnapshot()
 	a.turnSeq++
 	tracker := newTurnTracker(a.turnSeq)
 	tracker.editedSinceVerify = a.Verification.Pending()
@@ -177,6 +236,7 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 		} else {
 			a.Messages = append(a.Messages, input)
 		}
+		a.updateSnapshot()
 	}
 	maxStopChecks := defaultMaxStopChecks
 	stopRejections := 0

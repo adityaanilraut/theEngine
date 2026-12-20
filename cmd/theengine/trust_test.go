@@ -168,13 +168,15 @@ func TestDefaultToolSet(t *testing.T) {
 	t.Setenv("THEENGINE_API_KEY", "dummy")
 	client := llmtest.Server(t, func(n int, req llm.ChatRequest) string {
 		defs, _ := json.Marshal(req.Tools)
-		for _, name := range []string{"bash", "web_fetch", "task", "job_output", "create_goal", "cron_create"} {
+		for _, name := range []string{"read", "bash", "edit", "write", "glob", "grep", "web_fetch", "task"} {
 			if !strings.Contains(string(defs), `"name":"`+name+`"`) {
 				t.Errorf("invocation %d missing %s", n, name)
 			}
 		}
-		if strings.Contains(string(defs), `"name":"ask_user"`) {
-			t.Error("headless run offered interactive questions")
+		for _, omitted := range []string{"ask_user", "todo_write", "cron_create", "create_goal", "job_output", "list_dir"} {
+			if strings.Contains(string(defs), `"name":"`+omitted+`"`) {
+				t.Errorf("headless run unexpectedly offered %s", omitted)
+			}
 		}
 		return llmtest.SSE(llmtest.TextDelta("ok"))
 	})

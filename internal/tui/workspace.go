@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/adityaanilraut/theEngine/internal/llm"
 	"github.com/adityaanilraut/theEngine/internal/session"
 	"github.com/adityaanilraut/theEngine/internal/textutil"
+	"github.com/adityaanilraut/theEngine/internal/tools"
 	"github.com/adityaanilraut/theEngine/internal/ui"
 )
 
@@ -25,6 +27,7 @@ type toolHistoryMsg []agent.ToolActivity
 type reasoningMsg string
 type inspectToolsMsg struct{}
 type pickSessionMsg struct {
+	title string
 	items []pickerItem
 	reply chan string
 }
@@ -32,26 +35,64 @@ type pickSessionMsg struct {
 var _ ui.Workspace = (*Adapter)(nil)
 
 func (a *Adapter) Progress(label string, retryUntil time.Time) {
+	a.mu.Lock()
+	a.flushReadsLocked()
+	a.mu.Unlock()
 	a.send(progressMsg{label, retryUntil})
+}
+
+// Only scrollback is grouped. The inspector receives every result immediately.
+type readGroup struct {
+	first agent.ToolActivity
+	paths map[string]bool
+}
+
+func (a *Adapter) flushReadsLocked() {
+	g := a.reads
+	if g.paths == nil {
+		return
+	}
+	a.reads = readGroup{}
+	if len(g.paths) > 1 {
+		g.first.Target = fmt.Sprintf("%d files", len(g.paths))
+	}
+	a.printToolLocked(g.first)
+}
+
+func (a *Adapter) printToolLocked(entry agent.ToolActivity) {
+	width := int(a.width.Load())
+	if width <= 0 {
+		width = 80
+	}
+	block := []string{a.st.toolSummary(entry, width)}
+	if width >= 40 || (width >= 20 && (entry.State == agent.ToolFailed || entry.State == agent.ToolDenied)) {
+		block = append(block, a.st.toolPreviewLines(entry, width)...)
+	}
+	a.println(strings.Join(block, "\n"))
 }
 
 func (a *Adapter) ToolActivity(entry agent.ToolActivity) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if entry.State == agent.ToolRunning {
-		if entry.Name != "" {
-			a.flushPartialsLocked()
+	read := tools.CanonicalName(entry.Name) == "read"
+	if entry.Name != "" && (a.text != "" || a.reason != "") {
+		a.flushPartialsLocked()
+	} else if !read || entry.RunID != a.reads.first.RunID {
+		a.flushReadsLocked()
+	}
+	switch {
+	case entry.State == agent.ToolRunning:
+		// The live region renders in-progress calls.
+	case read && entry.State == agent.ToolDone && entry.Diff == "":
+		if a.reads.paths == nil {
+			a.reads = readGroup{first: entry, paths: make(map[string]bool)}
+		} else {
+			a.reads.first.Duration += entry.Duration
 		}
-	} else {
-		width := int(a.width.Load())
-		if width <= 0 {
-			width = 80
-		}
-		block := []string{a.st.toolSummary(entry, width)}
-		if width >= 40 {
-			block = append(block, a.st.toolPreviewLines(entry, width)...)
-		}
-		a.println(strings.Join(block, "\n"))
+		a.reads.paths[entry.Target] = true
+	default:
+		a.flushReadsLocked()
+		a.printToolLocked(entry)
 	}
 	a.send(toolMsg(entry))
 }
@@ -138,8 +179,20 @@ func (a *Adapter) PickSession(sessions []*session.Session, current string) (stri
 		}
 		items = append(items, pickerItem{id: saved.ID, title: saved.Title(), detail: meta})
 	}
+	return a.pick("Resume session", items)
+}
+
+func (a *Adapter) PickChoice(title string, choices []ui.Choice) (string, bool) {
+	items := make([]pickerItem, 0, len(choices))
+	for _, c := range choices {
+		items = append(items, pickerItem{id: c.ID, title: c.Title, detail: c.Detail})
+	}
+	return a.pick(title, items)
+}
+
+func (a *Adapter) pick(title string, items []pickerItem) (string, bool) {
 	reply := make(chan string, 1)
-	a.send(pickSessionMsg{items: items, reply: reply})
+	a.send(pickSessionMsg{title: title, items: items, reply: reply})
 	select {
 	case id := <-reply:
 		return id, id != ""
@@ -151,10 +204,6 @@ func (a *Adapter) PickSession(sessions []*session.Session, current string) (stri
 func (a *Adapter) InspectTools() { a.send(inspectToolsMsg{}) }
 
 func (s styler) toolSummary(entry agent.ToolActivity, width int) string {
-	state := string(entry.State)
-	if state == "" {
-		state = "tool"
-	}
 	color := sgrGreen
 	icon := "✓"
 	switch entry.State {
@@ -169,20 +218,36 @@ func (s styler) toolSummary(entry agent.ToolActivity, width int) string {
 	case agent.ToolSaved:
 		color, icon = sgrYellow, "◐"
 	}
-	state = strings.ToUpper(state[:1]) + state[1:]
 	suffix := ""
 	if entry.Duration > 0 {
-		suffix += " · " + entry.Duration.Round(time.Millisecond).String()
+		suffix = " · " + entry.Duration.Round(time.Millisecond).String()
 	}
-	if width >= 60 && (entry.Output != "" || entry.Diff != "") {
-		suffix += " · Ctrl+O details"
+	title := toolTitle(entry)
+	state := ""
+	if entry.State == agent.ToolDone {
+		verb := ""
+		switch tools.CanonicalName(entry.Name) {
+		case "read":
+			verb = "Read"
+		case "edit":
+			verb = "Edited"
+		case "write":
+			verb = "Wrote"
+		case "grep":
+			verb = "Searched"
+		}
+		if verb != "" || (entry.Name == "bash" && entry.Target != "") {
+			title = strings.TrimSpace(verb + " " + textutil.OneLine(terminalText(entry.Target), 100))
+		}
+	} else if name := string(entry.State); name != "" {
+		state = " " + strings.ToUpper(name[:1]) + name[1:] + " ·"
 	}
-	prefix := "  " + icon + " " + state + " · "
+	prefix := "  " + icon + state + " "
 	available := width - textWidth(prefix+suffix)
 	if available < 4 {
-		return truncate(icon+" "+state+" · "+toolTitle(entry), width)
+		return truncate(icon+state+" "+title, width)
 	}
-	return "  " + s.paint(color, icon+" "+state) + s.paint(sgrBorderMuted, " · ") + s.paint(sgrBold, truncate(toolTitle(entry), available)) + s.paint(sgrMuted, suffix)
+	return "  " + s.paint(color, icon+state) + " " + s.paint(sgrBold, truncate(title, available)) + s.paint(sgrMuted, suffix)
 }
 
 func toolTitle(entry agent.ToolActivity) string {
@@ -194,6 +259,24 @@ func toolTitle(entry agent.ToolActivity) string {
 }
 
 func terminalText(s string) string { return textutil.TerminalText(s) }
+
+var diagnostic = regexp.MustCompile(`(?i)(--- FAIL:|\b(?:error|exception|panic|fatal|failed|failure)\b|:[0-9]+(:[0-9]+)?:|^FAIL\b)`)
+
+// Prefer the first diagnostic with its context. A trailing exit status is
+// normally less informative than the command output just above it.
+func failurePreview(lines []string) []string {
+	if len(lines) <= 3 {
+		return lines
+	}
+	start := len(lines) - 3
+	for i, line := range lines {
+		if diagnostic.MatchString(line) {
+			start = min(i, start)
+			break
+		}
+	}
+	return lines[start : start+3]
+}
 
 // toolPreviewLines formats compact inline diffs, failure snippets, or shell
 // tails beneath a completed tool summary line.
@@ -222,24 +305,24 @@ func (s styler) toolPreviewLines(entry agent.ToolActivity, width int) []string {
 	}
 	var out []string
 	if isFailure {
-		const maxErr = 3
-		color := sgrRed
-		extra := len(lines) - maxErr
-		if extra > 0 {
-			lines = lines[:maxErr]
-		}
-		for _, l := range lines {
-			out = append(out, gutter+s.paint(color, truncate(l, innerW)))
+		preview := failurePreview(lines)
+		extra := len(lines) - len(preview)
+		for _, l := range preview {
+			out = append(out, gutter+s.paint(sgrRed, truncate(l, innerW)))
 		}
 		if extra > 0 {
-			out = append(out, gutter+s.paint(sgrMuted, fmt.Sprintf("… +%d more lines · Ctrl+O details", extra)))
+			noun := "lines"
+			if extra == 1 {
+				noun = "line"
+			}
+			out = append(out, gutter+s.paint(sgrMuted, truncate(fmt.Sprintf("… %d %s hidden", extra, noun), innerW)))
 		}
 		return out
 	}
 	const maxTail = 4
 	hidden := len(lines) - maxTail
 	if hidden > 0 {
-		out = append(out, gutter+s.paint(sgrMuted, fmt.Sprintf("… %d earlier lines · Ctrl+O details", hidden)))
+		out = append(out, gutter+s.paint(sgrMuted, fmt.Sprintf("… %d earlier lines", hidden)))
 		lines = lines[hidden:]
 	}
 	for _, l := range lines {

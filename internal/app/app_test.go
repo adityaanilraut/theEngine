@@ -146,14 +146,19 @@ func TestDefaultCodingTurn(t *testing.T) {
 				for _, def := range req.Tools {
 					names = append(names, def.Function.Name)
 				}
-				want := []string{
-					"read", "bash", "edit", "write", "list_dir", "glob", "grep", "web_fetch",
-					"job_output", "job_kill", "todo_write", "task",
-					"create_goal", "get_goal", "set_goal_budget", "update_goal",
-					"cron_create", "cron_list", "cron_delete",
-				}
+				var want []string
 				if mode == "interactive" {
-					want = append(want, "notify_user", "ask_user")
+					want = []string{
+						"read", "bash", "edit", "write", "list_dir", "glob", "grep", "web_fetch",
+						"job_output", "job_kill", "todo_write", "task",
+						"create_goal", "get_goal", "set_goal_budget", "update_goal",
+						"cron_create", "cron_list", "cron_delete",
+						"notify_user", "ask_user",
+					}
+				} else {
+					want = []string{
+						"read", "bash", "edit", "write", "glob", "grep", "web_fetch", "task",
+					}
 				}
 				if !slices.Equal(names, want) {
 					t.Errorf("offered tools = %v", names)
@@ -420,7 +425,7 @@ func TestSessionPersistsAndRestoresTodos(t *testing.T) {
 		}
 		return llmtest.SSE(llmtest.TextDelta("all set"))
 	})
-	a := newTestApp(client, func(a *App) { a.cfg.MaxSteps = 5 })
+	a := newTestApp(client, func(a *App) { a.cfg.MaxSteps = 5; a.enableTodos = true })
 	s := session.New("/proj", "m")
 	a.Load(s)
 	if err := a.Turn("plan it"); err != nil {
@@ -428,7 +433,7 @@ func TestSessionPersistsAndRestoresTodos(t *testing.T) {
 	}
 
 	// Reload into a fresh App and verify todos are restored into the agent's TodoStore.
-	a2 := newTestApp(client, func(a *App) { a.cfg.MaxSteps = 5 })
+	a2 := newTestApp(client, func(a *App) { a.cfg.MaxSteps = 5; a.enableTodos = true })
 	loaded, err := session.Load(s.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -584,7 +589,7 @@ func TestExpandAtFiles(t *testing.T) {
 	if len(imgs) != 1 || imgs[0].MIMEType != "image/png" || imgs[0].Data == "" {
 		t.Errorf("expected shot.png attached as image, got: %+v", imgs)
 	}
-	if len(logs) != 2 || logs[0] != "▸ attached @note.txt" || logs[1] != "▸ attached image @shot.png" {
+	if len(logs) != 3 || logs[2] != "Skipped @bin.dat: unsupported binary format" || logs[0] != "▸ attached @note.txt" || logs[1] != "▸ attached image @shot.png" {
 		t.Errorf("unexpected logs: %v", logs)
 	}
 }
@@ -701,5 +706,50 @@ func TestInterruptStates(t *testing.T) {
 	}
 	if a.Interrupt() {
 		t.Fatal("second Interrupt while unwinding should report false")
+	}
+}
+
+func TestInteractiveChangeSummary(t *testing.T) {
+	for _, check := range []string{"", "  ", "echo passed"} {
+		t.Run("verify_"+check, func(t *testing.T) {
+			t.Setenv("THEENGINE_HOME", t.TempDir())
+			dir := t.TempDir()
+			t.Chdir(dir)
+			client := llmtest.Server(t, func(n int, req llm.ChatRequest) string {
+				if n == 1 {
+					return llmtest.SSE(llmtest.ToolDelta(0, "w", "write", `{"path":"file.txt","content":"added"}`))
+				}
+				return llmtest.SSE(llmtest.TextDelta("done"))
+			})
+			var summary string
+			u := &choiceWorkspaceFrontend{}
+			u.onLog = func(line string) {
+				if strings.Contains(line, "file changed") {
+					summary = line
+				}
+			}
+			cfg := config.Config{BaseURL: client.BaseURL, Model: "fixture", MaxSteps: 5, Permission: permissions.Allow}
+			if check != "" {
+				cfg.Verify = []string{check}
+			}
+			a := New(cfg, u, true, "test")
+			defer a.Close()
+			if err := a.Load(session.New(dir, "fixture")); err != nil {
+				t.Fatal(err)
+			}
+			if banner := a.banner(); strings.Contains(banner, "fixture") || strings.Contains(banner, "session ") || !strings.Contains(banner, "/help") {
+				t.Fatal(banner)
+			}
+			if err := a.Turn("write a file"); err != nil {
+				t.Fatal(err)
+			}
+			want := "1 file changed · +1 −0"
+			if strings.TrimSpace(check) != "" {
+				want += " · ✓ Verified"
+			}
+			if summary != want {
+				t.Fatalf("summary = %q, want %q", summary, want)
+			}
+		})
 	}
 }

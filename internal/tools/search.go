@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/adityaanilraut/theEngine/internal/protect"
 	"github.com/adityaanilraut/theEngine/internal/textutil"
 )
 
@@ -24,12 +25,12 @@ const maxGlobResults = 1000
 func globTool() *Tool {
 	return &Tool{
 		Name:        "glob",
-		Description: "Find files by glob pattern, e.g. **/*.go, src/**/*.{ts,tsx}. A pattern without / matches file names at any depth. Respects .gitignore and skips .git and node_modules unless no_ignore is true.",
+		Description: "Find files by glob pattern (e.g. **/*.py). Respects .gitignore.",
 		Params: Object([]string{"pattern"}, map[string]any{
 			"pattern":   Param("string", "Glob pattern"),
-			"path":      Param("string", "Directory to search (default: current directory)"),
-			"exclude":   Param("string", "Exclude files matching this glob pattern"),
-			"no_ignore": Param("boolean", "Include files ignored by .gitignore and default skip directories (still skips .git)"),
+			"path":      Param("string", "Base directory (default: .)"),
+			"exclude":   Param("string", "Exclude glob"),
+			"no_ignore": Param("boolean", "Include gitignored files"),
 		}),
 		MainArgKey: "pattern",
 		ReadOnly:   true,
@@ -82,24 +83,24 @@ func globTool() *Tool {
 func grepTool() *Tool {
 	return &Tool{
 		Name:        "grep",
-		Description: "Search file contents with a regular expression (Go RE2 syntax) or literal string. Respects .gitignore and skips binary files, .git and node_modules unless no_ignore is true.",
+		Description: "Search file contents by regex (RE2) or literal string. Respects .gitignore.",
 		Params: Object([]string{"pattern"}, map[string]any{
-			"pattern":       Param("string", "Regular expression (or literal text when fixed_strings is true)"),
-			"path":          Param("string", "File or directory to search (default: current directory)"),
-			"glob":          Param("string", "Only search files matching this glob, e.g. *.go"),
-			"exclude":       Param("string", "Exclude files matching this glob"),
-			"ignore_case":   Param("boolean", "Case-insensitive search"),
-			"fixed_strings": Param("boolean", "Treat pattern as a literal string instead of a regex"),
-			"context":       Param("integer", "Number of context lines before and after each match (max 20)"),
-			"before":        Param("integer", "Number of context lines before each match (max 20; overrides context)"),
-			"after":         Param("integer", "Number of context lines after each match (max 20; overrides context)"),
+			"pattern":       Param("string", "Regex or literal (with fixed_strings)"),
+			"path":          Param("string", "File or directory (default: .)"),
+			"glob":          Param("string", "Include file glob"),
+			"exclude":       Param("string", "Exclude file glob"),
+			"ignore_case":   Param("boolean", "Case-insensitive"),
+			"fixed_strings": Param("boolean", "Literal match"),
+			"context":       Param("integer", "Context lines (max 20)"),
+			"before":        Param("integer", "Lines before match (max 20)"),
+			"after":         Param("integer", "Lines after match (max 20)"),
 			"output_mode": map[string]any{
 				"type":        "string",
 				"enum":        []string{"content", "files_with_matches", "count"},
-				"description": "Output format: content (default, path:line:text), files_with_matches (file paths only), or count (path:count)",
+				"description": "content (default), files_with_matches, or count",
 			},
-			"no_ignore": Param("boolean", "Include files ignored by .gitignore and default skip directories (still skips .git)"),
-			"limit":     Param("integer", "Maximum matches or files (default 200)"),
+			"no_ignore": Param("boolean", "Include gitignored files"),
+			"limit":     Param("integer", "Max results (default 200)"),
 		}),
 		MainArgKey: "pattern",
 		ReadOnly:   true,
@@ -232,7 +233,6 @@ func grepTool() *Tool {
 					}
 					var prev []ctxLine
 					lastEmitted := 0
-					hasFileOut := false
 					afterRem := 0
 					for lineNum := 1; sc.Scan(); lineNum++ {
 						if ctx.Err() != nil {
@@ -249,18 +249,16 @@ func grepTool() *Tool {
 								if len(prev) > 0 {
 									firstNum = prev[0].num
 								}
-								if hasFileOut && firstNum > lastEmitted+1 {
+								if lastEmitted > 0 && firstNum > lastEmitted+1 {
 									out = append(out, "--")
 								}
 								for _, pl := range prev {
 									out = append(out, fmt.Sprintf("%s-%d-%s", p, pl.num, pl.text))
-									lastEmitted = pl.num
 								}
 								prev = prev[:0]
 							}
 							out = append(out, fmt.Sprintf("%s:%d:%s", p, lineNum, textutil.Clip(string(line), 300)))
 							lastEmitted = lineNum
-							hasFileOut = true
 							afterRem = afterCtx
 							matches++
 						} else if hasCtx {
@@ -309,9 +307,22 @@ var (
 	skipDirs = map[string]bool{".git": true, ".hg": true, ".svn": true, "node_modules": true, "__pycache__": true, ".venv": true}
 )
 
+// ProjectFiles lists candidate file references using the same exclusions as glob.
+func ProjectFiles(ctx context.Context, limit int) []string {
+	paths := make([]string, 0)
+	_ = walkFiles(ctx, ".", false, func(path, rel string) bool {
+		if !strings.ContainsAny(path, "\r\n\t") && textutil.TerminalText(path) == path {
+			paths = append(paths, path)
+		}
+		return len(paths) < limit
+	})
+	return paths
+}
+
 // walkFiles calls fn for every regular file under root until fn returns false.
 // When noIgnore is false, it skips default skipDirs and honors .gitignore files.
 func walkFiles(ctx context.Context, root string, noIgnore bool, fn func(path, rel string) bool) error {
+	blocked := ignorePaths(protect.From(ctx).Root)
 	var gi *gitignoreMatcher
 	if !noIgnore {
 		gi = newGitignoreMatcher(root)
@@ -330,6 +341,12 @@ func walkFiles(ctx context.Context, root string, noIgnore bool, fn func(path, re
 		slashRel := filepath.ToSlash(rel)
 		if p == root {
 			slashRel = filepath.Base(p)
+		}
+		if protect.Sensitive(p) || blocked(p, d.IsDir()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if d.IsDir() {
 			if p != root {

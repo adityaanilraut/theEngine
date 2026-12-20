@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/adityaanilraut/theEngine/internal/protect"
 )
 
 var mcpHTTP = func() *http.Client {
@@ -48,7 +50,7 @@ func (s *stderrBuf) String() string {
 func (c *Client) start() error {
 	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
 	setProcessGroup(cmd)
-	cmd.Env = os.Environ()
+	cmd.Env = (protect.Policy{}).Environment()
 	for k, v := range c.cfg.Env {
 		cmd.Env = append(cmd.Env, k+"="+os.ExpandEnv(v))
 	}

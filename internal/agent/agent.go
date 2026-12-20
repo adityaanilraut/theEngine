@@ -21,10 +21,14 @@ var ErrResponseTruncated = errors.New("response truncated (max_tokens reached)")
 
 // UsageStats tracks cumulative token usage across an agent's lifetime.
 type UsageStats struct {
+	Unpriced         map[string]llm.TokenCounts
 	Steps            int
 	PromptTokens     int
 	CachedTokens     int
 	CompletionTokens int
+	ReasoningTokens  int
+	Cost             float64
+	HasCost          bool
 }
 
 type Agent struct {
@@ -36,6 +40,7 @@ type Agent struct {
 	Goal            *automation.Tracker
 	GoalOwner       bool
 	Files           *tools.Workspace
+	versions        tools.ReadVersions
 	Notices         func() string
 	Todos           *tools.TodoStore // optional persistent plan preserved across compaction
 	Messages        []llm.Message    // Messages[0] is the system prompt
@@ -65,10 +70,13 @@ type Agent struct {
 	Log                func(string) // tool activity and status lines
 	StopChecks         []StopCheck  // optional completion gates run before accepting a final answer
 
-	usage   int // total tokens the API reported for the last request
-	usageAt int // len(Messages) when usage was reported
-	stats   UsageStats
-	turnSeq int
+	usage      int // total tokens the API reported for the last request
+	usageAt    int // len(Messages) when usage was reported
+	statsMu    sync.Mutex
+	stats      UsageStats
+	snapTokens int
+	snapMsgs   int
+	turnSeq    int
 
 	queueMu        sync.Mutex
 	running        bool
@@ -153,7 +161,7 @@ func (a *Agent) log(s string) {
 	}
 }
 
-func formatTokens(b *strings.Builder, label string, prompt, cached, completion int) {
+func formatTokens(b *strings.Builder, label string, prompt, cached, completion, reasoning int) {
 	if prompt <= 0 && completion <= 0 {
 		return
 	}
@@ -162,12 +170,15 @@ func formatTokens(b *strings.Builder, label string, prompt, cached, completion i
 	} else {
 		fmt.Fprintf(b, " · %s=%d out=%d", label, prompt, completion)
 	}
+	if reasoning > 0 {
+		fmt.Fprintf(b, " reasoning=%d", reasoning)
+	}
 }
 
 func formatStepLog(step int, dur time.Duration, u llm.Usage, toolCalls int, finish string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[step %d] %s", step, dur.Round(10*time.Millisecond))
-	formatTokens(&b, "in", u.PromptTokens, u.CachedTokens(), u.CompletionTokens)
+	formatTokens(&b, "in", u.PromptTokens, u.CachedTokens(), u.CompletionTokens, u.ReasoningTokens())
 	if toolCalls > 0 {
 		fmt.Fprintf(&b, " · tools=%d", toolCalls)
 	}
@@ -180,6 +191,6 @@ func formatStepLog(step int, dur time.Duration, u llm.Usage, toolCalls int, fini
 func formatTurnSummary(s UsageStats, dur time.Duration) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[done] %d step(s) · %s", s.Steps, dur.Round(10*time.Millisecond))
-	formatTokens(&b, "total in", s.PromptTokens, s.CachedTokens, s.CompletionTokens)
+	formatTokens(&b, "total in", s.PromptTokens, s.CachedTokens, s.CompletionTokens, s.ReasoningTokens)
 	return b.String()
 }

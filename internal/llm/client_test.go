@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -328,5 +330,22 @@ func TestMessageMultimodalJSON(t *testing.T) {
 	}
 	if multiOut.Content != "describe this" || len(multiOut.Images) != 1 || multiOut.Images[0].MIMEType != "image/png" || multiOut.Images[0].Data != "iVBORw0KGgo=" {
 		t.Fatalf("multimodal round-trip = %+v", multiOut)
+	}
+}
+
+func TestRequestErrorSummaries(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&apiError{status: 429}, "rate limiting"},
+		{&apiError{status: 400, body: "context_length_exceeded"}, "Context too large"},
+		{&apiError{status: 400, body: "unsupported option"}, "model settings"},
+		{&url.Error{Err: &net.DNSError{Name: "invalid"}}, "DNS"},
+		{&url.Error{Err: context.DeadlineExceeded}, "timed out"},
+	} {
+		if got, ok := ErrorSummary(tc.err); !ok || !strings.Contains(got, tc.want) {
+			t.Errorf("%v: got %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adityaanilraut/theEngine/internal/protect"
 	"github.com/adityaanilraut/theEngine/internal/textutil"
 )
 
@@ -18,16 +19,15 @@ import (
 func ForegroundShell() *Tool { return bash(nil) }
 
 func bash(jobs *Jobs) *Tool {
-	description := "Run a shell command and return its combined output. Uses bash or sh on Unix and cmd.exe on Windows."
+	description := "Run a shell command and return combined stdout/stderr."
 	params := map[string]any{
 		"command": Param("string", "Command to run"),
-		"cwd":     Param("string", "Working directory for the command (default: current directory)"),
+		"cwd":     Param("string", "Working directory (default: .)"),
 		"timeout": Param("integer", "Timeout in seconds (default 120, max 600)"),
 	}
 	if jobs != nil {
-		description += " Use background=true to start a job, then check it with job_output."
-		params["background"] = Param("boolean", "Run as a background job and return its id immediately")
-		params["timeout"] = Param("integer", "Timeout in seconds (default 120 for foreground, max 600; optional for background)")
+		description += " Set background=true for async jobs (inspect via job_output)."
+		params["background"] = Param("boolean", "Run in background and return job id")
 	}
 	return &Tool{
 		Name:        "bash",
@@ -88,8 +88,11 @@ func runCommand(ctx context.Context, command, cwd string, timeout time.Duration,
 	defer cancel()
 	cmd := shellCommand(ctx, command)
 	cmd.Dir = cwd
+	if err := protect.From(ctx).Wrap(cmd); err != nil {
+		return "", err
+	}
 	out := &headTailBuffer{headMax: 512 << 10, tailMax: 512 << 10}
-	if spill {
+	if spill && !protect.From(ctx).Enabled {
 		out.spillAfter = MaxOutput - 200
 	}
 	cmd.Stdout, cmd.Stderr = out, out
@@ -118,7 +121,7 @@ func runCommand(ctx context.Context, command, cwd string, timeout time.Duration,
 	if spillPath != "" {
 		s += "\n[full output saved to " + spillPath + "]"
 	}
-	return s, err
+	return protect.Redact(s), err
 }
 
 // streamUpdateWriter wraps a headTailBuffer and emits completed non-empty
@@ -159,7 +162,7 @@ func (w *streamUpdateWriter) Write(p []byte) (int, error) {
 	}
 	w.mu.Unlock()
 	for _, line := range toEmit {
-		w.emit(line)
+		w.emit(protect.Redact(line))
 	}
 	return len(p), nil
 }
@@ -178,7 +181,7 @@ func (w *streamUpdateWriter) Flush() {
 	}
 	w.mu.Unlock()
 	if emit {
-		w.emit(textutil.OneLine(line, 120))
+		w.emit(textutil.OneLine(protect.Redact(line), 120))
 	}
 }
 

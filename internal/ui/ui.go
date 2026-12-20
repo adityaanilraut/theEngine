@@ -268,7 +268,11 @@ func (u *UI) Ask(ctx context.Context, request permissions.Request) (string, erro
 		fmt.Fprint(os.Stderr, "Answer (blank to skip) > ")
 	} else {
 		fmt.Fprintln(os.Stderr, u.paint("33", "Approve "+tool+"?"))
+		if preview := request.CommandPreview(); preview != "" {
+			fmt.Fprintln(os.Stderr, textutil.TerminalText(preview))
+		}
 		fmt.Fprintln(os.Stderr, textutil.TerminalText(request.Details()))
+		tool = textutil.OneLine(request.ApprovalScope(), 120)
 		fmt.Fprintf(os.Stderr, "[y] allow once · [n] deny · [a] allow %s until exit · or type feedback\n> ", tool)
 	}
 	u.modeMu.Unlock()

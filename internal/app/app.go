@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -20,8 +21,10 @@ import (
 	"github.com/adityaanilraut/theEngine/internal/automation"
 	"github.com/adityaanilraut/theEngine/internal/config"
 	"github.com/adityaanilraut/theEngine/internal/llm"
+	"github.com/adityaanilraut/theEngine/internal/lsp"
 	"github.com/adityaanilraut/theEngine/internal/mcp"
 	"github.com/adityaanilraut/theEngine/internal/permissions"
+	"github.com/adityaanilraut/theEngine/internal/protect"
 	"github.com/adityaanilraut/theEngine/internal/session"
 	"github.com/adityaanilraut/theEngine/internal/skills"
 	"github.com/adityaanilraut/theEngine/internal/textutil"
@@ -30,6 +33,8 @@ import (
 )
 
 type App struct {
+	reviewedTree   string
+	reviewedPatch  [32]byte
 	cfg            config.Config
 	version        string
 	llm            *llm.Client
@@ -49,12 +54,14 @@ type App struct {
 	sess           *session.Session
 	verbose        bool
 	interactive    bool
+	enableTodos    bool
 	finalOnly      bool
 	pendingContext []string
 
-	mu        sync.Mutex
-	cancel    context.CancelFunc // cancels the running turn
-	canceled  bool               // whether Ctrl-C was already pressed for the active turn
+	mu       sync.Mutex
+	cancel   context.CancelFunc // cancels the running turn
+	canceled bool               // whether Ctrl-C was already pressed for the active turn
+
 	sigCh     chan os.Signal
 	closeOnce sync.Once
 }
@@ -74,7 +81,11 @@ func New(cfg config.Config, u ui.Frontend, interactive bool, version string) *Ap
 		app.perm.Ask = u.Ask
 		app.workspace, _ = u.(ui.Workspace)
 	}
-	app.skills = skills.Load(skillDirs()...)
+	if interactive {
+		app.skills = skills.Load(skillDirs()...)
+	} else {
+		app.skills = skills.Load(projectSkillDirs()...)
+	}
 	app.prompts = loadPromptTemplates(promptDirs()...)
 	app.jobs = tools.NewJobs()
 	app.jobs.Notify = func(line string) {
@@ -85,6 +96,9 @@ func New(cfg config.Config, u ui.Frontend, interactive bool, version string) *Ap
 		u.Log(line)
 	}
 	app.tools = tools.NativeWithJobs(app.jobs)
+	if cfg.LSP {
+		app.tools = append(app.tools, lsp.Tool())
+	}
 	if len(app.skills) > 0 {
 		app.tools = append(app.tools, skills.Tool(app.skills))
 	}
@@ -103,12 +117,23 @@ func (app *App) SetVerbose(v bool) {
 	}
 }
 
-// skillDirs lists skill directories, project before user.
-func skillDirs() []string {
+// SetEnableTodos enables the todo_write tool in headless mode.
+func (app *App) SetEnableTodos(v bool) {
+	app.enableTodos = v
+}
+
+// projectSkillDirs lists project-local skill directories.
+func projectSkillDirs() []string {
 	var dirs []string
 	for _, d := range []string{".theengine", ".agents", ".claude"} {
 		dirs = append(dirs, filepath.Join(d, "skills"))
 	}
+	return dirs
+}
+
+// skillDirs lists skill directories, project before user.
+func skillDirs() []string {
+	dirs := projectSkillDirs()
 	dirs = append(dirs, filepath.Join(config.HomeDir(), "skills"))
 	if home, err := os.UserHomeDir(); err == nil {
 		for _, d := range []string{".agents", ".claude"} {
@@ -201,7 +226,7 @@ func (app *App) agentChecks(sub, readonly bool, todoStore *tools.TodoStore, log 
 	}
 	var verify agent.StopCheck
 	if !sub && !readonly {
-		if len(app.cfg.Verify) > 0 {
+		if strings.TrimSpace(strings.Join(app.cfg.Verify, " ")) != "" {
 			verify = app.verifyCheck(log)
 		} else {
 			stopChecks = append(stopChecks, agent.CheckUnverifiedEdits())
@@ -274,7 +299,7 @@ func (app *App) verifyCheck(log func(string)) agent.StopCheck {
 		if !state.EditedSinceVerify {
 			return "", nil
 		}
-		for _, cmd := range cmds {
+		for _, cmd := range verificationCommands(cmds, state.EditedFiles) {
 			cmd = strings.TrimSpace(cmd)
 			if cmd == "" {
 				continue
@@ -282,7 +307,7 @@ func (app *App) verifyCheck(log func(string)) agent.StopCheck {
 			if log != nil {
 				log("▸ verify " + textutil.OneLine(cmd, 120))
 			}
-			out, err := tools.RunCommand(ctx, cmd, "", 120*time.Second)
+			out, err := tools.RunCommand(ctx, cmd, protect.From(ctx).Root, 120*time.Second)
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
@@ -368,6 +393,13 @@ func (app *App) Load(s *session.Session) error {
 		history = history[1:]
 	}
 	app.agent.Messages = append(app.agent.Messages, history...)
+	stats := agent.UsageStats(s.Usage)
+	// Older sessions stored only aggregate counts. Attribute them once on load.
+	if !stats.HasCost && stats.Unpriced == nil && stats.PromptTokens+stats.CompletionTokens > 0 {
+		stats.Unpriced = map[string]llm.TokenCounts{cmp.Or(s.Model, app.agent.Model): {Input: stats.PromptTokens, Cached: stats.CachedTokens, Output: stats.CompletionTokens}}
+	}
+	app.agent.RestoreStats(stats)
+	app.refreshGitStatus()
 	app.pushStatus()
 	return nil
 }
@@ -397,7 +429,9 @@ func (app *App) begin() (context.Context, func(), error) {
 	app.cancel = cancel
 	app.canceled = false
 	app.mu.Unlock()
-	return ctx, func() {
+	policy := app.cfg.Sandbox
+	policy.Root, _ = os.Getwd()
+	return policy.Context(ctx), func() {
 		cancel()
 		app.mu.Lock()
 		app.cancel = nil
@@ -459,15 +493,21 @@ func (app *App) pushStatus() {
 		return
 	}
 	stats := app.agent.Stats()
+	cost, _, _, hasCost := estimateCost(app.agent.Model, stats, app.cfg.Pricing)
+
 	app.ui.Status(ui.Status{
-		Plan:        app.sess != nil && app.sess.PlanMode,
-		Permission:  app.permissionLabel(),
-		Model:       app.agent.Model,
+		Plan:       app.sess != nil && app.sess.PlanMode,
+		Permission: app.permissionLabel(),
+		Model:      app.agent.Model,
+
 		Tokens:      app.agent.Tokens(),
 		ContextSize: app.agent.ContextWindow,
+		InputBudget: app.agent.InputBudget(),
 		PromptTok:   stats.PromptTokens,
 		CompTok:     stats.CompletionTokens,
 		CachedTok:   stats.CachedTokens,
+		Cost:        cost,
+		HasCost:     hasCost,
 		Thinking:    app.agent.ReasoningEffort,
 	})
 }
@@ -495,6 +535,7 @@ func (app *App) turn(input string, typed bool) error {
 	}
 	defer done()
 
+	defer app.watchMutations()()
 	var images []llm.Image
 	if typed {
 		if len(app.pendingContext) > 0 {
@@ -507,12 +548,14 @@ func (app *App) turn(input string, typed bool) error {
 	var idle func()
 	var streamed bool
 	var phase agent.EventKind
+	var runID string
 	if app.workspace != nil {
 		defer app.workspace.Progress("", time.Time{})
 	}
 	active.OnEvent = func(event agent.Event) {
 		switch event.Kind {
 		case agent.RunStart:
+			runID = event.RunID
 			app.sess.LastOutcome = "running"
 			if app.interactive {
 				idle = app.ui.SetBusyHandler(func(line string) {
@@ -556,10 +599,12 @@ func (app *App) turn(input string, typed bool) error {
 			app.progress("Compacting context")
 		case agent.CompactionEnd:
 			app.progress("Preparing next step")
+			app.pushStatus()
 		case agent.ChecksStart:
 			app.progress("Checking results")
 		case agent.TurnEnd:
 			app.ui.EndTurn()
+			app.pushStatus()
 			if event.Outcome == agent.Superseded && streamed {
 				app.ui.Log("  [draft superseded by steering]")
 			}
@@ -590,7 +635,26 @@ func (app *App) turn(input string, typed bool) error {
 			app.ui.Log("Goal paused. Use /goal status to review it.")
 		}
 	}
+	if app.interactive && runID != "" {
+		if files, added, removed := app.files.ChangeStats(runID); files > 0 {
+			noun := "files"
+			if files == 1 {
+				noun = "file"
+			}
+			summary := fmt.Sprintf("%d %s changed · +%d −%d", files, noun, added, removed)
+			if active.Verify != nil {
+				switch active.Verification {
+				case agent.Verified:
+					summary += " · ✓ Verified"
+				case agent.VerificationFailed:
+					summary += " · ✗ Verification failed"
+				}
+			}
+			app.ui.Log(summary)
+		}
+	}
 	app.progress("Saving session")
+	app.refreshGitStatus()
 	app.pushStatus()
 	if saveErr := app.save(); saveErr != nil {
 		return errors.Join(err, saveErr)
@@ -610,8 +674,28 @@ func (app *App) progress(label string) {
 
 func (app *App) queueInput(ctx context.Context, active *agent.Agent, line string) {
 	line = strings.TrimSpace(line)
-	if line == "/goal pause" && app.goal.Snapshot().Status == "active" {
+	if line == "" {
+		return
+	}
+	switch {
+	case line == "/goal pause" && app.goal.Snapshot().Status == "active":
 		app.Interrupt()
+		return
+	case line == "/tokens" || line == "/token":
+		app.ui.Log(app.formatTokensReport(true))
+		return
+	case line == "/status":
+		app.ui.Log(app.formatStatusSummary(true))
+		return
+	case line == "/output":
+		if app.workspace != nil {
+			app.workspace.InspectTools()
+		} else {
+			app.ui.Log("Use the interactive terminal to inspect saved tool output")
+		}
+		return
+	case line == "/help":
+		app.ui.Log(helpNotes)
 		return
 	}
 	queued, followUp := queuePrompt(line)
@@ -639,6 +723,7 @@ func (app *App) runShellEscape(cmd string, attach bool) {
 		return
 	}
 	defer done()
+	defer app.startCheckpoint(app.checkpointState())()
 	app.progress("Running shell command")
 	defer app.progress("")
 	update := func(line string) { app.ui.Log("  │ " + line) }
@@ -684,6 +769,7 @@ func (app *App) runShellEscape(cmd string, attach bool) {
 func saveSessionState(s *session.Session, a *agent.Agent, todos *tools.TodoStore) error {
 	s.Verification = string(a.Verification)
 	s.Messages, s.Model = a.Messages, a.Model
+	s.Usage = session.Usage(a.Stats())
 	if todos != nil {
 		s.Todos = todos.Items()
 	}
@@ -701,4 +787,43 @@ func (app *App) save() error {
 		return fmt.Errorf("could not save session: %w", err)
 	}
 	return nil
+}
+
+var goPackagePath = regexp.MustCompile("^[A-Za-z0-9_./-]+$")
+
+// Only specialize an explicitly configured Go suite. Keep its original place
+// in the command sequence and always run the full suite after focused checks.
+func verificationCommands(commands, changed []string) []string {
+	index := slices.Index(commands, "go test ./...")
+	if index < 0 {
+		return commands
+	}
+	packages := map[string]bool{}
+	for _, file := range changed {
+		if !strings.HasSuffix(file, ".go") || !filepath.IsLocal(file) {
+			continue
+		}
+		dir := filepath.ToSlash(filepath.Dir(file))
+		// Paths become shell arguments. Skip ambiguous paths and Go wildcards.
+		if !goPackagePath.MatchString(dir) || strings.Contains(dir, "...") {
+			continue
+		}
+		if dir != "." && slices.ContainsFunc(strings.Split(dir, "/"), func(part string) bool {
+			return strings.HasPrefix(part, ".") || strings.HasPrefix(part, "_") || part == "vendor" || part == "testdata"
+		}) {
+			continue
+		}
+		if dir != "." {
+			dir = "./" + dir
+		}
+		packages[dir] = true
+	}
+	if len(packages) == 0 {
+		return commands
+	}
+	focused := "go test " + strings.Join(slices.Sorted(maps.Keys(packages)), " ")
+	if slices.Contains(commands[:index], focused) {
+		return commands
+	}
+	return slices.Insert(slices.Clone(commands), index, focused)
 }
