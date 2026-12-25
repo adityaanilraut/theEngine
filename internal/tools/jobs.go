@@ -12,21 +12,23 @@ import (
 	"unicode/utf8"
 
 	"github.com/adityaanilraut/theEngine/internal/protect"
+	"github.com/adityaanilraut/theEngine/internal/textutil"
 )
 
 const jobOutputPageSize = MaxOutput - 500
 
 // job can own a process, a child agent or an interactive question.
 type job struct {
-	id      int
-	pid     int
-	cmd     string
-	started time.Time
-	ended   time.Time
-	out     tailBuffer
-	done    chan struct{}
-	err     error
-	cancel  context.CancelFunc
+	attached bool
+	id       int
+	pid      int
+	cmd      string
+	started  time.Time
+	ended    time.Time
+	out      tailBuffer
+	done     chan struct{}
+	err      error
+	cancel   context.CancelFunc
 
 	mu         sync.Mutex
 	lastOffset int64
@@ -34,13 +36,14 @@ type job struct {
 
 // Jobs owns background work for one session.
 type Jobs struct {
-	workers  sync.WaitGroup
-	mu       sync.Mutex
-	nextID   int
-	finished chan struct{}
-	notices  []string
-	Notify   func(string)
-	m        map[int]*job
+	workers      sync.WaitGroup
+	mu           sync.Mutex
+	nextID       int
+	finished     chan struct{}
+	notices      []string
+	noticeCursor uint64
+	Notify       func(string)
+	m            map[int]*job
 }
 
 func NewJobs() *Jobs {
@@ -84,8 +87,12 @@ func (js *Jobs) start(turnCtx context.Context, command, dir string, timeout time
 
 // Start detaches work from the tool batch. Session shutdown still cancels it.
 func (js *Jobs) Start(label string, run func(context.Context) (string, error)) int {
+	return js.StartAgent(label, false, run)
+}
+
+func (js *Jobs) StartAgent(label string, attached bool, run func(context.Context) (string, error)) int {
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &job{cmd: label, started: time.Now(), done: make(chan struct{}), cancel: cancel}
+	j := &job{attached: attached, cmd: label, started: time.Now(), done: make(chan struct{}), cancel: cancel}
 	js.launch(j, func() error {
 		result, err := run(ctx)
 		j.out.Write([]byte(result))
@@ -121,10 +128,39 @@ func (js *Jobs) launch(j *job, run func() error) {
 	}()
 }
 
+// Pending returns a stable prefix. Only a settled model step consumes it.
+func (js *Jobs) Pending() (string, func()) {
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	if len(js.notices) == 0 {
+		return "", nil
+	}
+	cursor := js.noticeCursor
+	var lines []string
+	size := 0
+	for _, line := range js.notices {
+		line = textutil.Truncate(protect.Redact(line), 4000)
+		if len(lines) > 0 && size+len(line) > 4000 {
+			break
+		}
+		size += len(line) + 1
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n"), func() {
+		js.mu.Lock()
+		defer js.mu.Unlock()
+		if js.noticeCursor == cursor {
+			js.notices = js.notices[len(lines):]
+			js.noticeCursor++
+		}
+	}
+}
+
 func (js *Jobs) Notices() string {
 	js.mu.Lock()
 	defer js.mu.Unlock()
 	lines := js.notices
+	js.noticeCursor++
 	js.notices = nil
 	return strings.Join(lines, "\n")
 }
@@ -134,6 +170,7 @@ func (js *Jobs) Reset() {
 	js.mu.Lock()
 	defer js.mu.Unlock()
 	clear(js.m)
+	js.noticeCursor++
 	js.notices = nil
 }
 
@@ -251,12 +288,32 @@ func (js *Jobs) KillAll() {
 	js.workers.Wait()
 }
 
+// RunningWithPrefix reports the ID of an active job whose label starts with prefix, or 0.
+func (js *Jobs) RunningWithPrefix(prefix string) int {
+	if js == nil {
+		return 0
+	}
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	for _, j := range js.m {
+		if j.status() == "running" && strings.HasPrefix(j.cmd, prefix) {
+			return j.id
+		}
+	}
+	return 0
+}
+
 // StopAfter cancels only jobs launched since the given boundary.
-func (js *Jobs) StopAfter(id int) {
+func (js *Jobs) StopAfter(id int) { js.stopAfter(id, false) }
+
+// StopAttached leaves independent background jobs running.
+func (js *Jobs) StopAttached(id int) { js.stopAfter(id, true) }
+
+func (js *Jobs) stopAfter(id int, attachedOnly bool) {
 	js.mu.Lock()
 	list := make([]*job, 0, len(js.m))
 	for _, j := range js.m {
-		if j.id > id {
+		if j.id > id && (!attachedOnly || j.attached) {
 			list = append(list, j)
 		}
 	}

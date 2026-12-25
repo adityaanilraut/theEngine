@@ -142,5 +142,5 @@ func (app *App) fireDue(now time.Time) error {
 		return nil
 	} // expired recurrence
 	app.ui.Log("Running schedule " + item.ID)
-	return app.turn("[Scheduled prompt "+item.ID+"]\n"+item.Prompt, false)
+	return app.turn("[Scheduled prompt "+item.ID+"]\n"+item.Prompt, "", false)
 }

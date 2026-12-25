@@ -77,3 +77,34 @@ func TestLoad(t *testing.T) {
 		t.Errorf("project config cleared global deny rules: %q", got)
 	}
 }
+
+func TestModelBudgets(t *testing.T) {
+	t.Setenv("THEENGINE_HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	cfg, err := LoadWithTrust(nil)
+	if err != nil || cfg.StreamIdleSeconds != 120 {
+		t.Fatalf("default timeout: %d, %v", cfg.StreamIdleSeconds, err)
+	}
+	for _, data := range []string{`{"stream_idle_timeout_seconds":-1}`, `{"model_context_windows":{"small":0}}`} {
+		if err := os.WriteFile(filepath.Join(HomeDir(), "config.json"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadWithTrust(nil); err == nil {
+			t.Errorf("accepted invalid settings: %s", data)
+		}
+	}
+}
+
+func TestAgentLimits(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("THEENGINE_HOME", home)
+	t.Chdir(t.TempDir())
+	for _, data := range []string{`{"max_agents":65}`, `{"max_agent_depth":9}`, `{"agent_timeout_seconds":-1}`, `{"agent_token_budget":-1}`, `{"profiles":{"lead":{"token_budget":-1}}}`} {
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadWithTrust(nil); err == nil {
+			t.Error("accepted invalid config", data)
+		}
+	}
+}

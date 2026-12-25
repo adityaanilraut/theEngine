@@ -309,8 +309,10 @@ var (
 
 // ProjectFiles lists candidate file references using the same exclusions as glob.
 func ProjectFiles(ctx context.Context, limit int) []string {
+	root := cmp.Or(protect.From(ctx).Root, ".")
 	paths := make([]string, 0)
-	_ = walkFiles(ctx, ".", false, func(path, rel string) bool {
+	_ = walkFiles(ctx, root, false, func(_ string, rel string) bool {
+		path := filepath.FromSlash(rel)
 		if !strings.ContainsAny(path, "\r\n\t") && textutil.TerminalText(path) == path {
 			paths = append(paths, path)
 		}

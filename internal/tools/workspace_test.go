@@ -251,3 +251,51 @@ func TestProtectedPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowExternalReads(t *testing.T) {
+	root := t.TempDir()
+	ext := t.TempDir()
+	t.Chdir(root)
+	extFile := filepath.Join(ext, "nginx.conf")
+	extSecret := filepath.Join(ext, ".env")
+	if err := os.WriteFile(extFile, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extSecret, []byte("SECRET=1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := tools.OpenWorkspace(filepath.Join(t.TempDir(), "history"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetAllowExternalReads(true)
+	readTool := tools.Native()[0]
+	for _, tItem := range tools.Native() {
+		if tItem.Name == "read" {
+			readTool = tItem
+		}
+	}
+	callFor := func(tool *tools.Tool, args map[string]string) *tools.PreparedCall {
+		raw, _ := json.Marshal(args)
+		p, err := tool.Prepare(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if err := w.Bind(callFor(readTool, map[string]string{"path": extFile})); err != nil {
+		t.Fatalf("external read denied: %v", err)
+	}
+	if err := w.Bind(callFor(readTool, map[string]string{"path": extSecret})); err == nil {
+		t.Fatal("external sensitive read allowed")
+	}
+	var writeTool *tools.Tool
+	for _, tItem := range tools.Native() {
+		if tItem.Name == "write" {
+			writeTool = tItem
+		}
+	}
+	if err := w.Bind(callFor(writeTool, map[string]string{"path": extFile, "content": "x"})); err == nil {
+		t.Fatal("external write allowed")
+	}
+}

@@ -185,3 +185,30 @@ func TestDefaultToolSet(t *testing.T) {
 		t.Fatalf("code %d: %q %q", code, out, stderr)
 	}
 }
+
+func TestPipedStdinIsLiteral(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("THEENGINE_HOME", t.TempDir())
+	t.Setenv("THEENGINE_TEST_ROLE", "cli")
+	t.Setenv("THEENGINE_MODEL", "fixture")
+	t.Setenv("THEENGINE_API_KEY", "fixture")
+	if err := os.WriteFile("notes.txt", []byte("private-file-content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := llmtest.Server(t, func(_ int, req llm.ChatRequest) string {
+		if got := req.Messages[len(req.Messages)-1].Content; got != "review\n\n@notes.txt" {
+			t.Errorf("unexpected input %q", got)
+		}
+		return llmtest.SSE(llmtest.TextDelta("ok"))
+	})
+	t.Setenv("THEENGINE_BASE_URL", client.BaseURL)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestCLIHelper$", "--", "-final-only", "-p", "review")
+	cmd.Stdin = strings.NewReader("@notes.txt\n")
+	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("output %q, %v", out, err)
+	}
+}

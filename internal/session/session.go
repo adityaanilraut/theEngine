@@ -40,6 +40,8 @@ type Session struct {
 	ID           string               `json:"id"`
 	Dir          string               `json:"dir"`
 	Model        string               `json:"model"`
+	Connection   string               `json:"connection,omitempty"`
+	Endpoint     string               `json:"endpoint_fingerprint,omitempty"`
 	Created      time.Time            `json:"created"`
 	Updated      time.Time            `json:"updated"`
 	Summary      string               `json:"title,omitempty"`
@@ -215,6 +217,30 @@ func (s *Session) Children() []*Session {
 	return listSessions(s.Dir, s.ID)
 }
 
+// Descendants collects nested usage without rescanning the session directory
+// for each generation. An invalid cycle cannot duplicate a session's bill.
+func (s *Session) Descendants() []*Session {
+	children := map[string][]*Session{}
+	paths, _ := filepath.Glob(filepath.Join(dir(), "*.json"))
+	for _, p := range paths {
+		child, err := loadMeta(strings.TrimSuffix(filepath.Base(p), ".json"))
+		if err == nil && child.Dir == s.Dir && child.ParentID != "" {
+			children[child.ParentID] = append(children[child.ParentID], child)
+		}
+	}
+	queue := []*Session{s}
+	seen := map[string]bool{s.ID: true}
+	for i := 0; i < len(queue); i++ {
+		for _, child := range children[queue[i].ID] {
+			if !seen[child.ID] {
+				seen[child.ID] = true
+				queue = append(queue, child)
+			}
+		}
+	}
+	return queue[1:]
+}
+
 func listSessions(workDir, parentID string) []*Session {
 	paths, _ := filepath.Glob(filepath.Join(dir(), "*.json"))
 	var list []*Session
@@ -265,6 +291,8 @@ func loadMeta(id string) (*Session, error) {
 			err = dec.Decode(&s.Dir)
 		case "model":
 			err = dec.Decode(&s.Model)
+		case "usage":
+			err = dec.Decode(&s.Usage)
 		case "created":
 			err = dec.Decode(&s.Created)
 		case "updated":

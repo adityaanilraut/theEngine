@@ -867,3 +867,17 @@ func TestApprovalSummaryAndScope(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectMemoryCommandSkipsHistory(t *testing.T) {
+	m, a := newTestModel()
+	path := t.TempDir() + "/history"
+	m.loadHistory(path)
+	m.ed.set("/memory add private note")
+	press(m, "enter")
+	if ev := nextEvent(t, a); ev.text != "/memory add private note" {
+		t.Fatalf("submission lost: %q", ev.text)
+	}
+	if !m.ed.empty() || len(m.ed.history) != 0 || len(loadHistory(path)) != 0 {
+		t.Fatal("memory command remained in the editor or history")
+	}
+}

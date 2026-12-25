@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ type PreparedCall struct {
 	Target     string
 	Concurrent bool
 	MayWrite   bool
+	Verify     bool
 	Preview    string
 	change     *Change
 	workspace  *Workspace
@@ -76,19 +78,32 @@ func (t *Tool) Prepare(raw json.RawMessage) (*PreparedCall, error) {
 		Tool: t, Args: bytes.Clone(raw), Target: t.target(args, raw),
 		Concurrent: t.ReadOnly, MayWrite: !t.ReadOnly,
 	}
-	switch t.Name {
+	switch CanonicalName(t.Name) {
+	case "edit", "write":
+		if verify, ok := args["verify"].(bool); ok {
+			// The agent consumes this flag. Direct file execution revalidates
+			// its arguments against the original native schema.
+			call.Verify = verify
+			delete(args, "verify")
+			call.Args, err = json.Marshal(args)
+			if err != nil {
+				return nil, err
+			}
+		}
 	case "task":
 		// A child can run writes unless explicitly restricted. Its own
 		// permissions are enforced on each child tool invocation.
 		readOnly, _ := args["readonly"].(bool)
 		isolated, _ := args["isolate"].(bool)
 		call.Concurrent, call.MayWrite = readOnly, !readOnly && !isolated
+	case "run_board":
+		call.Concurrent, call.MayWrite = false, true
 	case "lsp":
 		// Each query starts a language server. Bound concurrent indexing work.
 		call.Concurrent = false
 	case "create_goal", "get_goal", "set_goal_budget", "update_goal",
 		"cron_create", "cron_list", "cron_delete", "todo_write",
-		"job_kill", "job_output",
+		"job_kill", "job_output", "task_board", "send_message", "request_help", "handoff", "broadcast_message", "wait_agent",
 		"ask_user", "notify_user", "exit_plan_mode", "tool_search":
 		// Serialize session state changes, prompts and output cursors.
 		call.Concurrent, call.MayWrite = false, false
@@ -281,4 +296,26 @@ func validateValue(v any, schema map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// WithVerification extends only this agent's native edit schemas. No command
+// or policy can be supplied by the model; the app owns the configured checks.
+func WithVerification(t *Tool) *Tool {
+	if name := CanonicalName(t.Name); name != "write" && name != "edit" {
+		return t
+	}
+	params, ok := t.Params.(map[string]any)
+	if !ok {
+		return t
+	}
+	props, ok := params["properties"].(map[string]any)
+	if !ok {
+		return t
+	}
+	params, props = maps.Clone(params), maps.Clone(props)
+	props["verify"] = Param("boolean", "Run configured checks after this batch of changes and return the result. Set on the last edit or write.")
+	params["properties"] = props
+	copy := *t
+	copy.Params = params
+	return &copy
 }

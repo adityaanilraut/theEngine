@@ -36,6 +36,22 @@ func runTool(t *testing.T, name string, args any) (string, error) {
 	return runToolFrom(t, Native(), name, args)
 }
 
+func TestPreparedVerificationWithoutWorkspace(t *testing.T) {
+	t.Chdir(t.TempDir())
+	native := writeFile()
+	args := json.RawMessage(`{"path":"example","content":"ok","verify":true}`)
+	call, err := WithVerification(native).Prepare(args)
+	if err != nil || !call.Verify {
+		t.Fatalf("prepare with verification: %v", err)
+	}
+	if _, err := native.Prepare(args); err == nil {
+		t.Fatal("verification flag leaked into the shared tool schema")
+	}
+	if _, err := call.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFileTools(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "sub", "a.go")
@@ -837,5 +853,37 @@ func TestReadFileImageAndWebFetchImage(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].MIMEType != "image/png" || got[0].Data == "" {
 		t.Fatalf("unexpected image attachment from web_fetch: %+v", got)
+	}
+}
+
+func TestEditRecoveryLocations(t *testing.T) {
+	const body = "private line\n  return value\nnext\n  return value\n"
+	for _, tc := range []struct{ old, hint string }{
+		{"return value", "[2 4]"}, {"    return value", "[2 4]"}, {"missing", "shorter distinctive fragment"},
+	} {
+		_, _, err := (editInput{Old: tc.old, New: "different"}).apply(body)
+		if err == nil || !strings.Contains(err.Error(), tc.hint) || strings.Contains(err.Error(), "private line") {
+			t.Errorf("old %q: %v", tc.old, err)
+		}
+	}
+}
+
+func TestJobsRunningWithPrefix(t *testing.T) {
+	js := NewJobs()
+	done := make(chan struct{})
+	id := js.Start("agent child-1 scan", func(context.Context) (string, error) {
+		<-done
+		return "ok", nil
+	})
+	if got := js.RunningWithPrefix("agent child-1 "); got != id {
+		t.Fatalf("RunningWithPrefix = %d, want %d", got, id)
+	}
+	if got := js.RunningWithPrefix("agent other "); got != 0 {
+		t.Fatalf("unrelated prefix matched job %d", got)
+	}
+	close(done)
+	js.workers.Wait()
+	if got := js.RunningWithPrefix("agent child-1 "); got != 0 {
+		t.Fatalf("finished job still reported running: %d", got)
 	}
 }

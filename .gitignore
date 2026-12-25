@@ -4,3 +4,10 @@
 /theengine.exe
 *.out
 .DS_Store
+
+# Local credentials and test binaries
+.env
+.env.*
+!.env.example
+*.test
+*.test.exe

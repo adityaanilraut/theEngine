@@ -142,7 +142,8 @@ func (app *App) usage(running bool) (agent.UsageStats, int, int) {
 
 func (app *App) formatTokensReport(running bool) string {
 	a := app.agent
-	st, tokens, msgs := app.usage(running)
+	main, tokens, msgs := app.usage(running)
+	st := app.children.total(main)
 	ctxWin := a.ContextWindow
 	budget := a.InputBudget()
 
@@ -168,6 +169,10 @@ func (app *App) formatTokensReport(running bool) string {
 		return b.String()
 	}
 	fmt.Fprintf(&b, "Session Usage (%d steps)\n", st.Steps)
+	if st.Steps > main.Steps {
+		fmt.Fprintf(&b, "  Main agent     %s tokens\n", formatCommas(main.PromptTokens+main.CompletionTokens))
+		fmt.Fprintf(&b, "  Subagents      %s tokens\n", formatCommas(st.PromptTokens+st.CompletionTokens-main.PromptTokens-main.CompletionTokens))
+	}
 	fmt.Fprintf(&b, "  Input          %s tokens\n", formatCommas(st.PromptTokens))
 	if st.PromptTokens > 0 {
 		cached := min(st.CachedTokens, st.PromptTokens)
@@ -195,12 +200,13 @@ func (app *App) formatTokensReport(running bool) string {
 
 func (app *App) formatStatusSummary(running bool) string {
 	a := app.agent
-	st, tokens, _ := app.usage(running)
+	main, tokens, _ := app.usage(running)
+	st := app.children.total(main)
 	app.mu.Lock()
 	planning := app.sess.PlanMode
 	app.mu.Unlock()
 	status := fmt.Sprintf("model %s · session %s · ~%d/%d tokens · permission %s",
-		a.Model, app.sess.ID, tokens, a.ContextWindow, cmp.Or(app.permissionLabel(), app.perm.Mode))
+		app.modelLabel(), app.sess.ID, tokens, a.ContextWindow, cmp.Or(app.permissionLabel(), app.perm.Mode))
 	if planning {
 		status += " · plan mode"
 	}

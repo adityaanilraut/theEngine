@@ -29,6 +29,7 @@ func (e maxStepsError) Unwrap() error { return ErrMaxSteps }
 type EventKind string
 
 const (
+	MailEvent       EventKind = "mail"
 	ToolEvent       EventKind = "tool"
 	InputEvent      EventKind = "input"
 	RetryEvent      EventKind = "retry"
@@ -102,8 +103,8 @@ func (a *Agent) recordUsage(u llm.Usage) {
 	a.stats.CachedTokens += u.CachedTokens()
 	a.stats.CompletionTokens += u.CompletionTokens
 	a.stats.ReasoningTokens += u.ReasoningTokens()
-	if u.Cost > 0 {
-		a.stats.Cost += u.Cost
+	if u.Cost != nil {
+		a.stats.Cost += *u.Cost
 		a.stats.HasCost = true
 	} else if u.PromptTokens > 0 || u.CompletionTokens > 0 {
 		// Published snapshots must remain immutable during concurrent /tokens calls.
@@ -153,7 +154,7 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 	a.step, a.sequence = 0, 0
 	a.effects = Effects{}
 	checkpoint := a.Messages
-	savedUsage, savedUsageAt := a.usage, a.usageAt
+	savedUsage, savedUsageAt, savedProject := a.usage, a.usageAt, a.project
 	start, prior := time.Now(), a.Stats()
 	var picked []queuedInput
 	defer func() {
@@ -173,8 +174,9 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 		a.steering, a.followUps = nil, nil
 		a.queueMu.Unlock()
 		if runErr != nil {
+			a.writers = nil // the caller cancels and joins attached jobs on failure
 			a.Messages = checkpoint
-			a.usage, a.usageAt = savedUsage, savedUsageAt
+			a.usage, a.usageAt, a.project = savedUsage, savedUsageAt, savedProject
 		}
 		a.updateSnapshot()
 		cur := a.Stats()
@@ -198,7 +200,33 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 			a.Messages = append(a.Messages, llm.Message{Role: "assistant", Content: "(interrupted)"})
 		}
 	}
+	// Keep the first overview fixed for prefix caching. Subsequent rankings
+	// travel with their own inputs instead of rewriting the system prompt.
+	refreshProject := func(input *llm.Message) {
+		if a.ProjectContext == nil {
+			return
+		}
+		writable := a.tool("edit") != nil || a.tool("write") != nil
+		next := a.ProjectContext(ctx, input.Content, a.editedFiles, writable, a.Verify != nil)
+		if a.project == "" {
+			if next != "" {
+				a.project, a.usageAt = next, 0
+			}
+			return
+		}
+		previous := a.project
+		for _, m := range slices.Backward(a.Messages) {
+			if m.ProjectHint != "" {
+				previous = m.ProjectHint
+				break
+			}
+		}
+		if next != previous {
+			input.ProjectHint = next
+		}
+	}
 	prompt := llm.Message{Role: "user", Content: input, Images: images}
+	refreshProject(&prompt)
 	pins := contextPins{prompt: prompt, at: len(a.Messages)}
 	a.Messages = append(a.Messages, prompt)
 	a.updateSnapshot()
@@ -221,10 +249,17 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 		a.promptID = rand.Text()
 		a.showInput(kind, text)
 		input := a.prepareQueued(text)
+		refreshProject(&input)
 		pending = append(pending, input)
 		if kind == "follow-up" {
 			pins = contextPins{prompt: input, at: len(a.Messages)}
 		} else {
+			if pins.steerAt > 0 {
+				pins.earlier = append(pins.earlier, correction{pins.steerAt, textutil.Clip(pins.steer.Content, 800)})
+				if len(pins.earlier) > 2 {
+					pins.earlier = pins.earlier[1:]
+				}
+			}
 			pins.steerAt, pins.steer = len(a.Messages), input
 		}
 		if attachment {
@@ -233,13 +268,13 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 			last := &a.Messages[pins.steerAt]
 			last.Content += "\n\n" + input.Content
 			last.Images = slices.Concat(last.Images, input.Images)
+			last.ProjectHint = input.ProjectHint
 		} else {
 			a.Messages = append(a.Messages, input)
 		}
 		a.updateSnapshot()
 	}
 	maxStopChecks := defaultMaxStopChecks
-	stopRejections := 0
 	compactStopped := false
 	for step := 0; a.MaxSteps <= 0 || step < a.MaxSteps; step++ {
 		if err := ctx.Err(); err != nil {
@@ -252,18 +287,32 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 			pending = append(pending, a.Messages[result.Start:]...)
 			picked = nil
 			checkpoint = a.Messages
-			savedUsage, savedUsageAt = a.usage, a.usageAt
+			savedUsage, savedUsageAt, savedProject = a.usage, a.usageAt, a.project
 			if err := save(); err != nil {
 				result.Err = errors.Join(result.Err, err)
+			} else if result.Err == nil && result.ack != nil {
+				result.Err = result.ack()
 			}
 		}
 		var feedback string
 		if result.Err == nil && (result.Outcome == Complete || !canContinue) && !a.pendingSteering(canContinue) {
-			feedback, result.Err = a.checkCompletion(ctx, tracker, canContinue && stopRejections < maxStopChecks)
+			checks, stop := a.goalContext(ctx)
+			feedback, result.Err = a.checkCompletion(checks, tracker, canContinue && tracker.stopRejections < maxStopChecks)
+			if result.Err == nil {
+				result.Err = checks.Err()
+			}
+			stop()
 			if feedback != "" {
-				stopRejections++
+				tracker.stopRejections++
+			}
+			if feedback == "" && result.Err == nil && a.HasMail != nil && a.HasMail() {
+				a.emit(Event{Kind: DraftRejected, Text: "new agent messages arrived"})
+				result.Outcome = Continue
 			}
 			if a.GoalOwner && result.Outcome == Complete {
+				if feedback == "" && result.Err == nil && a.Goal.Snapshot().Status == "active" && a.GoalBusy != nil && a.GoalBusy() {
+					feedback = "Background work is still running. Wait for or stop it before requesting completion again."
+				}
 				passed := feedback == "" && result.Err == nil
 				reminder := a.Goal.CheckCompletion(passed)
 				if passed {
@@ -287,7 +336,7 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 		if canContinue {
 			if _, steering := a.nextInput(false); steering != "" {
 				accept("steer", steering, result.Attachment)
-				stopRejections = 0
+				tracker.stopRejections = 0
 				continue
 			}
 		}
@@ -303,7 +352,7 @@ func (a *Agent) RunWithImages(ctx context.Context, input string, images []llm.Im
 		if canContinue {
 			if kind, next := a.nextInput(true); next != "" {
 				accept(kind, next, false)
-				stopRejections = 0
+				tracker.stopRejections = 0
 				continue
 			}
 		}

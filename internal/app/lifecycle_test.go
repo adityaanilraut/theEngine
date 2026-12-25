@@ -333,7 +333,11 @@ func TestCompactionPreservesPromptAndToolExchangeAfterReload(t *testing.T) {
 			u := &coreTestFrontend{}
 			a := New(cfg, u, mode == "manual", "test")
 			defer a.Close()
-			a.Load(s)
+			// Endpoint confirmation has already happened for this fixture.
+			s.Endpoint = modelTarget{client: client}.fingerprint()
+			if err := a.Load(s); err != nil {
+				t.Fatal(err)
+			}
 			prompt := "active request"
 			if mode == "manual" {
 				prompt = "/compact"

@@ -112,6 +112,12 @@ func TestLunaOpenAIRouting(t *testing.T) {
 		{"gpt-6-luna", "medium", true, "/responses"},
 		{"gpt-6-luna", "high", true, "/responses"},
 		{"gpt-6-luna", "low", false, "/chat/completions"},
+		{"gpt-6.1-terra", "", true, "/responses"},
+		{"gpt-6.1-terra", "medium", true, "/responses"},
+		{"gpt-6.1-terra", "none", true, "/chat/completions"},
+		{"gpt-6.1-terra", "medium", false, "/chat/completions"},
+		{"gpt-6", "low", true, "/responses"},
+		{"gpt-60-other", "low", true, "/chat/completions"},
 		{"other", "low", true, "/chat/completions"},
 	} {
 		req := modelRequest{ChatRequest: lunaRequest(tc.effort), path: "/chat/completions"}

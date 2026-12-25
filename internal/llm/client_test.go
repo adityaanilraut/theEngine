@@ -2,12 +2,14 @@ package llm
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -341,11 +343,60 @@ func TestRequestErrorSummaries(t *testing.T) {
 		{&apiError{status: 429}, "rate limiting"},
 		{&apiError{status: 400, body: "context_length_exceeded"}, "Context too large"},
 		{&apiError{status: 400, body: "unsupported option"}, "model settings"},
+		{&url.Error{Err: x509.UnknownAuthorityError{}}, "TLS verification failed"},
 		{&url.Error{Err: &net.DNSError{Name: "invalid"}}, "DNS"},
 		{&url.Error{Err: context.DeadlineExceeded}, "timed out"},
 	} {
 		if got, ok := ErrorSummary(tc.err); !ok || !strings.Contains(got, tc.want) {
 			t.Errorf("%v: got %q, want %q", tc.err, got, tc.want)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTLSErrorNotRetried(t *testing.T) {
+	calls := 0
+	c := &Client{
+		BaseURL:    "https://example.invalid/v1",
+		MaxRetries: 3,
+		HTTP: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			return nil, x509.UnknownAuthorityError{}
+		})},
+	}
+	if _, _, err := c.ChatStream(t.Context(), ChatRequest{Model: "m"}, nil, nil); err == nil {
+		t.Fatal("expected TLS error")
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 (no retries on x509 error)", calls)
+	}
+}
+
+func TestOpenRouterRateLimits(t *testing.T) {
+	reset := strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)
+	for _, tc := range []struct {
+		name, body, retryAfter, want string
+		retries                      int
+	}{
+		{"daily", `{"error":{"message":"Rate limit exceeded: free-models-per-day"}}`, "", "daily free-model quota", 3},
+		{"upstream", `{"error":{"metadata":{"raw":"private data temporarily rate-limited upstream"}}}`, "", "/model openrouter/free", 0},
+		{"reset", `{"error":{"metadata":{"headers":{"X-RateLimit-Reset":"` + reset + `"}}}}`, "", "Retry in ", 3},
+		{"retry after", "private data", "120", "Retry in 2m", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Client{BaseURL: "https://openrouter.ai/api/v1", MaxRetries: tc.retries,
+				HTTP: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {tc.retryAfter}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+				})}}
+			ctx := WithRetryCallback(t.Context(), func(int, time.Duration, error) { t.Fatal("unexpected retry") })
+			_, _, err := c.ChatStream(ctx, ChatRequest{Model: "test:free"}, nil, nil)
+			got, ok := ErrorSummary(err)
+			if !ok || !strings.Contains(got, tc.want) || strings.Contains(got, "private data") {
+				t.Fatalf("summary %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

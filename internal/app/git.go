@@ -12,6 +12,10 @@ import (
 func repositoryStatus(dir string) (branch string, dirty bool, modified []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	return repositoryStatusContext(ctx, dir)
+}
+
+func repositoryStatusContext(ctx context.Context, dir string) (branch string, dirty bool, modified []string) {
 	git := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
@@ -20,7 +24,7 @@ func repositoryStatus(dir string) (branch string, dirty bool, modified []string)
 	}
 	// Porcelain v2 has stable headers even on unborn branches and in
 	// non-English locales. The first non-header record means dirty.
-	out, err := git("--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z")
+	out, err := git("--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z")
 	if err != nil {
 		return "", false, nil
 	}

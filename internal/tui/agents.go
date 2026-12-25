@@ -34,6 +34,7 @@ type agentPanel struct {
 }
 
 type agentRow struct {
+	cost                               string
 	live                               *ui.AgentRun
 	title, activity, transcript, draft string
 	tools                              map[uint64]string
@@ -66,8 +67,14 @@ func (p *agentPanel) update(msg agentMsg) {
 			mode = "background"
 		}
 		title := textutil.OneLine(terminalText(run.Profile+" · "+run.Description), 200)
+		if run.Depth > 1 {
+			title = strings.Repeat("  ", run.Depth-1) + "↳ " + title
+		}
 		r := &agentRow{live: run, title: title, started: time.Now(), activity: "Starting", tools: make(map[uint64]string)}
 		meta := []string{mode}
+		if run.Parent != "" {
+			meta = append(meta, "parent "+run.Parent)
+		}
 		if run.Model != "" {
 			meta = append(meta, run.Model)
 		}
@@ -88,8 +95,14 @@ func (p *agentPanel) update(msg agentMsg) {
 		}
 		r.tokens = msg.usage.PromptTokens + msg.usage.CompletionTokens
 		r.cached = msg.usage.CachedTokens
+		if msg.usage.HasCost {
+			r.cost = fmt.Sprintf(" · $%.4f", msg.usage.Cost)
+		}
 		switch e.Kind {
+		case agent.MailEvent:
+			r.add("Inbox\n" + e.Text)
 		case agent.TurnStart:
+			r.add(fmt.Sprintf("Step %d · %s", r.turns+1, time.Now().Format("15:04:05")))
 			r.turns++
 			r.activity = "Waiting for model"
 		case agent.RetryEvent:
@@ -250,6 +263,9 @@ func (m *model) agentLine(r *agentRow, selected bool) string {
 	}
 	if r.tokens > 0 {
 		meta += " · " + textutil.FormatTokens(r.tokens) + " tok"
+	}
+	if width >= 84 {
+		meta += r.cost
 	}
 	if r.cached > 0 && width >= 68 {
 		meta += " R" + textutil.FormatTokens(r.cached)

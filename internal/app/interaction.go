@@ -168,6 +168,10 @@ func (app *App) TogglePlan() {
 // -> Ask (never unlocking writes if started in Read-only mode). When
 // config.ShiftTabMode is "plan", it only toggles plan mode on and off.
 func (app *App) CycleMode() {
+	if app.jobs.RunningWithPrefix("agent ") > 0 && app.cfg.ShiftTabMode != "plan" {
+		app.ui.Log("Wait for active agents before changing their permission mode")
+		return
+	}
 	if app.cfg.ShiftTabMode == "plan" {
 		app.TogglePlan()
 		return
@@ -262,7 +266,7 @@ func (app *App) planCommand(arg string) {
 			return
 		}
 		app.setPlanning(false)
-		if err := app.turn("Implement this approved plan:\n"+app.sess.Plan, false); err != nil {
+		if err := app.turn("Implement this approved plan:\n"+app.sess.Plan, "", false); err != nil {
 			app.showError(err)
 		}
 		return

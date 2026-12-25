@@ -24,6 +24,7 @@ type Effects struct {
 }
 
 type TaskResult struct {
+	writer  <-chan error
 	RunID   string
 	Outcome Outcome
 	Usage   UsageStats
@@ -31,6 +32,15 @@ type TaskResult struct {
 }
 
 type taskKey struct{}
+
+// TrackWriter joins shared-workspace children at the next verification boundary.
+// The worker publishes one result even when its caller has been cancelled.
+func TrackWriter(ctx context.Context, done <-chan error) {
+	if dst, ok := ctx.Value(taskKey{}).(*TaskResult); ok {
+		dst.writer = done
+		dst.Effects.Unknown = true
+	}
+}
 
 func (a *Agent) ReportTask(ctx context.Context, err error) TaskResult {
 	return a.reportTask(ctx, err, a.effects)
@@ -42,7 +52,7 @@ func (a *Agent) ReportIsolatedTask(ctx context.Context, err error) TaskResult {
 }
 
 func (a *Agent) reportTask(ctx context.Context, err error, effects Effects) TaskResult {
-	result := TaskResult{a.runID, outcomeFor(err), a.Stats(), effects}
+	result := TaskResult{RunID: a.runID, Outcome: outcomeFor(err), Usage: a.Stats(), Effects: effects}
 	if dst, ok := ctx.Value(taskKey{}).(*TaskResult); ok {
 		*dst = result
 	}
@@ -183,6 +193,7 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall, truncated bo
 	messages := make([]llm.Message, len(results))
 	var images []tools.ImageAttachment
 	var journalErr error
+	tracker.verifyBatch = false
 	for i, r := range results {
 		e := r.Activity
 		messages[i] = llm.Message{Role: "tool", ToolCallID: e.CallID, Content: e.Output}
@@ -190,15 +201,16 @@ func (a *Agent) runTools(ctx context.Context, calls []llm.ToolCall, truncated bo
 		if r.journalErr != nil {
 			journalErr = errors.Join(journalErr, r.journalErr)
 		}
-		backgroundBash := false
-		if e.Name == "bash" && batch[i].prepared != nil {
-			var in struct{ Background bool }
-			backgroundBash = json.Unmarshal(batch[i].prepared.Args, &in) == nil && in.Background
-		}
 		if r.Effects.Unknown || len(r.Effects.Changed) > 0 {
 			a.Verification = Unchecked
 		}
-		tracker.record(r, backgroundBash)
+		if p := batch[i].prepared; p != nil && p.Verify && len(r.Effects.Changed) > 0 {
+			tracker.verifyBatch = true
+		}
+		if child := e.Child; child != nil && child.writer != nil {
+			a.writers = append(a.writers, child.writer)
+		}
+		tracker.record(r, batch[i].prepared, protect.From(ctx).Root)
 		if e.Name == "tool_search" && r.Err == nil {
 			// The previous prompt usage excludes newly discovered schemas.
 			a.usageAt = 0
@@ -246,7 +258,12 @@ func (a *Agent) execute(ctx context.Context, in invocation) (r ToolResult) {
 		} else if a.Verbose {
 			log(fmt.Sprintf("  ✓ %s (%s, %dB)", label, e.Duration, len(e.Output)))
 		}
-		e.Output = textutil.Truncate(protect.Redact(e.Output), tools.MaxOutput)
+		rawOutput := e.Output
+		redacted := protect.Redact(rawOutput)
+		e.Output = textutil.Truncate(redacted, tools.MaxOutput)
+		if redacted != rawOutput && tools.CanonicalName(e.Name) != "bash" {
+			e.Output += "\n[engine: output contains [REDACTED] secret values; exact-match edit on redacted lines will not match the file on disk]"
+		}
 		if a.Journal != nil && r.journalErr == nil {
 			r.journalErr = a.Journal(*e)
 		}

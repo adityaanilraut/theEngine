@@ -8,6 +8,7 @@ import (
 )
 
 type toolScope struct {
+	member                    member
 	child, planning, readonly bool
 	allow                     []string
 }
@@ -87,6 +88,13 @@ func (app *App) agentTools(scope toolScope, log func(string)) ([]*tools.Tool, *t
 		if !scope.child {
 			add(app.askTool())
 		}
+	}
+	if app.team != nil && !scope.planning && (scope.child || !scope.readonly) {
+		if scope.child && !scope.readonly && !scope.member.leaf && scope.member.depth < app.cfg.MaxAgentDepth {
+			add(app.taskFor(scope.member, log))
+		}
+		add(app.coordinationTools(scope.member)...)
+		add(app.boardTools(scope.child, log)...)
 	}
 	// Explicit profiles can use their selected tools even when they omit
 	// the discovery tool. Denying search also keeps schemas directly visible.

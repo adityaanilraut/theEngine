@@ -357,10 +357,10 @@ func (in editInput) apply(original string) (string, string, error) {
 			}
 		}
 		if n == 0 {
-			return "", "", errors.New(prefix + "old_string not found in file")
+			return "", "", errors.New(prefix + "old_string not found in file" + editHint(content, oldStr, false))
 		}
 		if n > 1 && !op.All {
-			return "", "", fmt.Errorf("%sold_string matches %d times; add surrounding context or set replace_all", prefix, n)
+			return "", "", fmt.Errorf("%sold_string matches %d times%s; add surrounding context or set replace_all", prefix, n, editHint(content, oldStr, true))
 		}
 		if !op.All {
 			n = 1
@@ -380,6 +380,49 @@ func (in editInput) apply(original string) (string, string, error) {
 		return content, fmt.Sprintf("edited %s (1 replacement(s) at line %d)", in.Path, firstLine), nil
 	}
 	return content, fmt.Sprintf("edited %s (%d replacement(s))", in.Path, totalReplacements), nil
+}
+
+// Staging can precede user approval. Return locations, never file contents,
+// and never apply an approximate match.
+func editHint(content, old string, exact bool) string {
+	var lines []int
+	if exact {
+		line := 1
+		for len(lines) < 3 && old != "" {
+			before, after, ok := strings.Cut(content, old)
+			if !ok {
+				break
+			}
+			line += strings.Count(before, "\n")
+			lines = append(lines, line)
+			line += strings.Count(old, "\n")
+			content = after
+		}
+		return fmt.Sprintf(" at lines %v", lines)
+	}
+	// Use the longest meaningful line as an anchor, ignoring indentation.
+	anchor := ""
+	for line := range strings.SplitSeq(old, "\n") {
+		if line = strings.TrimSpace(line); len(line) > len(anchor) {
+			anchor = line
+		}
+	}
+	if len(anchor) >= 4 {
+		lineNo := 0
+		for line := range strings.SplitSeq(content, "\n") {
+			lineNo++
+			if strings.Contains(line, anchor) {
+				lines = append(lines, lineNo)
+				if len(lines) == 3 {
+					break
+				}
+			}
+		}
+	}
+	if len(lines) > 0 {
+		return fmt.Sprintf(". Read around lines %v and copy exact spacing", lines)
+	}
+	return ". Search for a shorter distinctive fragment, then read the surrounding lines"
 }
 
 // compactDiffLines produces a concise unified-style preview of changes between

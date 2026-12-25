@@ -5,12 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
-
-	"slices"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/adityaanilraut/theEngine/internal/agent"
@@ -24,7 +20,7 @@ import (
 const helpNotes = `Prefix with !cmd to run shell and attach output, or !!cmd without attaching.
 Reference @path or @"path with spaces" in a prompt to attach a file.
 Type while running to steer mid-turn, or /queue <msg> to queue a follow-up.
-While running, /tokens, /status, /output, /help, /queue and /goal pause work directly.
+While running, /agents, /messages, /send, /board, /tokens, /status, /output, /help, /queue and /goal pause work directly.
 Type / for the command menu. ↑↓ select, Enter or Tab inserts, Esc closes.
 Shift+Tab cycles mode. Alt+T cycles thinking effort.
 During approval, y allows once, n denies, a remembers until exit, f gives feedback and d shows full bash arguments.
@@ -40,7 +36,10 @@ var builtinCommands = []ui.Command{
 	{Name: "/goal", Arguments: "[objective|new text|budget unit value|pause|resume|cancel|replace text|status]", Description: "Manage an autonomous goal"},
 	{Name: "/cron", Arguments: "[list|add EXPR prompt|once EXPR prompt|delete id]", Description: "Manage scheduled prompts"},
 	{Name: "/tasks", Arguments: "[id|stop id]", Description: "List, inspect or stop background work"},
-	{Name: "/agents", Description: "List profiles and resumable agents"},
+	{Name: "/agents", Description: "List profiles, agent hierarchy, status and cost"},
+	{Name: "/messages", Arguments: "[agent ID]", Description: "Inspect agent messages and delivery status"},
+	{Name: "/send", Arguments: "ID message", Description: "Message a running or resumable agent"},
+	{Name: "/board", Arguments: "[retry ID [profile]]", Description: "Inspect dependencies, retry or reassign a task"},
 	{Name: "/plan", Arguments: "[on|off|show|approve|request]", Description: "Plan without editing, then approve or revise"},
 	{Name: "/diff", Arguments: "[path]", Description: "Preview latest native file changes"},
 	{Name: "/undo", Arguments: "[path]", Description: "Restore latest native file changes"},
@@ -50,7 +49,8 @@ var builtinCommands = []ui.Command{
 	{Name: "/sessions", Description: "List sessions in this directory"},
 	{Name: "/resume", Arguments: "[id]", Description: "Find and resume a saved session"},
 	{Name: "/compact", Description: "Summarize older conversation to free context"},
-	{Name: "/model", Arguments: "[name]", Description: "Show or switch the model"},
+	{Name: "/memory", Arguments: "[add NOTE|remove NUMBER]", Description: "Show or edit project notes shared across sessions"},
+	{Name: "/model", Arguments: "[name]", Description: "Switch models or manage provider connections"},
 	{Name: "/thinking", Arguments: "[default|none|low|medium|high|xhigh|max]", Description: "Set reasoning effort"},
 	{Name: "/output", Description: "Inspect recent tool output and diffs"},
 	{Name: "/tools", Description: "List available tools"},
@@ -70,7 +70,7 @@ func (app *App) banner() string {
 		if app.sess.PlanMode {
 			parts = append(parts, "Plan")
 		}
-		parts = append(parts, app.permissionLabel(), app.agent.Model, "thinking "+cmp.Or(app.agent.ReasoningEffort, "default"))
+		parts = append(parts, app.permissionLabel(), app.modelLabel(), "thinking "+cmp.Or(app.agent.ReasoningEffort, "default"))
 	}
 	if cwd, err := os.Getwd(); err == nil {
 		if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(cwd, home) {
@@ -171,6 +171,9 @@ func PrintSessions(dir string, print func(string)) {
 
 // command handles a slash command and reports whether to keep running.
 func (app *App) command(line string) bool {
+	if app.teamCommand(line) {
+		return true
+	}
 	u := app.ui
 	cmd, arg, _ := strings.Cut(line, " ")
 	arg = strings.TrimSpace(arg)
@@ -208,11 +211,6 @@ func (app *App) command(line string) bool {
 		app.cronCommand(arg)
 	case "/tasks":
 		app.taskCommand(arg)
-	case "/agents":
-		u.Log("Profiles · " + strings.Join(app.profileNames(), ", "))
-		for _, child := range app.sess.Children() {
-			u.Log(fmt.Sprintf("%s · %s · %s", child.ID, child.Profile, textutil.OneLine(child.Summary, 80)))
-		}
 	case "/plan":
 		app.planCommand(arg)
 	case "/diff", "/undo":
@@ -251,7 +249,7 @@ func (app *App) command(line string) bool {
 		}
 		u.Log("session renamed: " + title)
 	case "/new":
-		if err := app.Load(session.New(cwd, app.agent.Model)); err != nil {
+		if err := app.Load(session.New(cwd, cmp.Or(app.initialModel, app.agent.Model))); err != nil {
 			u.Error(err.Error())
 			break
 		}
@@ -290,12 +288,7 @@ func (app *App) command(line string) bool {
 			u.Error(err.Error())
 			break
 		}
-		prev := app.cfg.Model
-		if s.Model != "" {
-			app.cfg.Model = s.Model
-		}
 		if err := app.Load(s); err != nil {
-			app.cfg.Model = prev
 			u.Error(err.Error())
 			break
 		}
@@ -328,6 +321,14 @@ func (app *App) command(line string) bool {
 				u.Error(err.Error())
 			}
 		}
+	case "/memory":
+		if err := app.memory.command(arg); err != nil {
+			u.Error(err.Error())
+			break
+		}
+		app.agent.SetMemory(app.memory.prompt())
+		app.pushStatus()
+		u.Log(app.memory.display())
 	case "/model":
 		app.modelCommand(arg)
 	case "/thinking":
@@ -397,50 +398,22 @@ func (app *App) replaySession() {
 }
 
 func (app *App) modelCommand(name string) {
-	if name == "" {
-		picker, ok := app.workspace.(ui.ChoicePicker)
-		if !ok {
-			app.ui.Log("model: " + app.agent.Model)
-			return
-		}
-		app.progress("Loading models")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		fetched, err := app.llm.ListModels(ctx)
-		cancel()
-		app.progress("")
-
-		names := []string{app.agent.Model, app.cfg.SubagentModel}
-		names = append(names, slices.Sorted(maps.Keys(app.cfg.Pricing))...)
-		names = append(names, fetched...)
-		seen := make(map[string]bool, len(names))
-		choices := make([]ui.Choice, 0, len(names))
-		for _, id := range names {
-			id = strings.TrimSpace(id)
-			if id == "" || seen[id] {
-				continue
-			}
-			seen[id] = true
-			var details []string
-			if id == app.agent.Model {
-				details = append(details, "current")
-			}
-			if _, priced := lookupModelPrice(id, app.cfg.Pricing); priced {
-				details = append(details, "priced")
-			}
-			choices = append(choices, ui.Choice{ID: id, Title: id, Detail: strings.Join(details, " · ")})
-		}
-		if err != nil && len(choices) <= 1 {
-			app.ui.Log("model: " + app.agent.Model + " (could not list models: " + err.Error() + ")")
-			return
-		}
-		name, ok = picker.PickChoice("Select model", choices)
-		if !ok {
-			return
+	var err error
+	if name != "" {
+		err = app.switchModel(modelTarget{app.sess.Connection, app.connectionName, name, app.llm})
+	} else {
+		switch picker := app.workspace.(type) {
+		case modelPicker:
+			err = app.pickModel(picker)
+		case ui.ChoicePicker:
+			err = app.pickConfiguredModel(picker)
+		default:
+			app.ui.Log("model: " + app.modelLabel() + " · use the interactive terminal to manage connections")
 		}
 	}
-	app.agent.Model, app.cfg.Model = name, name
-	app.pushStatus()
-	app.ui.Log("model: " + name)
+	if err != nil {
+		app.ui.Error(err.Error())
+	}
 }
 
 func (app *App) thinkingCommand(arg string) {

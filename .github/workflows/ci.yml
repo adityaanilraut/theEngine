@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -28,11 +28,28 @@ jobs:
       - name: Verify dependencies
         run: go mod verify
 
+      - name: Check formatting and module files
+        if: runner.os == 'Linux'
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          go mod tidy -diff
+
       - name: Vet
         run: go vet ./...
 
-      - name: Test
+      - name: Test with race detection
+        if: runner.os != 'Windows'
         run: go test -race ./...
 
+      # Shell fixtures in the full suite currently expect a Unix shell.
+      - name: Test Windows runtime and persistence
+        if: runner.os == 'Windows'
+        run: |
+          go test ./internal/filelock ./internal/session ./internal/providers ./internal/permissions ./internal/llm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test ./internal/app -run 'TestCodingEvaluation|TestConfiguredResume|TestModelWindows|TestProjectMemory|TestZeroPrice|TestOnlyExpand'
+
       - name: Build
+        env:
+          CGO_ENABLED: '0'
         run: go build ./cmd/theengine

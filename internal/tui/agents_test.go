@@ -258,3 +258,23 @@ func TestAgentPanelTrimPreservesLiveAndSelectedRows(t *testing.T) {
 		t.Fatal("selected row should remain valid")
 	}
 }
+
+func TestAgentHierarchyMailAndCost(t *testing.T) {
+	m, _ := newTestModel()
+	m.width, m.height = 110, 25
+	run := &ui.AgentRun{ID: "worker", Parent: "lead", Depth: 2, Profile: "explore", Description: "Check API"}
+	m.Update(agentMsg{run: run, event: agent.Event{Kind: agent.RunStart}})
+	m.Update(agentMsg{run: run, event: agent.Event{Kind: agent.TurnStart}})
+	m.Update(agentMsg{run: run, event: agent.Event{Kind: agent.MailEvent, Text: "API changed"}, usage: agent.UsageStats{HasCost: true, Cost: 0.002}})
+	pressCtrlG(m)
+	if v := m.View().Content; !strings.Contains(v, "↳") || !strings.Contains(v, "$0.0020") {
+		t.Fatal(v)
+	}
+	press(m, "enter")
+	v := m.View().Content
+	for _, want := range []string{"parent lead", "Step 1", "API changed"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %s in %s", want, v)
+		}
+	}
+}

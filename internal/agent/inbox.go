@@ -10,6 +10,16 @@ import (
 
 type queuedInput struct{ kind, text string }
 
+// Wake interrupts only speculative inference. The mailbox supplies the data
+// on retry, without expanding references or treating it as typed user input.
+func (a *Agent) Wake() {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	if a.requestCancel != nil {
+		a.requestCancel(errSteered)
+	}
+}
+
 // QueueInput accepts input only while its originating run is open.
 func (a *Agent) QueueInput(ctx context.Context, msg string, followUp bool) bool {
 	msg = strings.TrimSpace(msg)

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adityaanilraut/theEngine/internal/agent"
@@ -67,49 +68,51 @@ func (a *App) checkpointState() checkpoint {
 }
 
 func (a *App) startCheckpoint(c checkpoint) func() {
+	return a.startFullCheckpoint(c, "")
+}
+
+func (a *App) startFullCheckpoint(c checkpoint, nativeRun string) func() {
 	noop := func() {}
 	if a.files == nil || a.sess.PlanMode || a.perm.Mode == permissions.ReadOnly {
 		return noop
 	}
-	before, err := a.files.Capture(config.HomeDir())
+	changes, err := a.files.StartCheckpoint(nativeRun, config.HomeDir())
 	if err != nil {
 		a.ui.Error("Checkpoint skipped: " + err.Error())
 		return noop
 	}
-
-	id := time.Now().Format("20060102-150405.000000000")
 	return func() {
-		after, err := a.files.Capture(config.HomeDir())
-		if err == nil {
-			c.Files = tools.Changes(before, after)
-			// A newly visible file may have existed before an ignore rule changed.
-			for path := range c.Files.Before {
-				if base := filepath.Base(path); base == ".gitignore" || base == ".theengineignore" {
-					a.ui.Error("Checkpoint skipped because ignore rules changed")
-					return
-				}
-			}
-			c.Count = len(c.Files.Before)
-			if c.Count == 0 {
-				return
-			}
-			var data []byte
-			data, err = json.Marshal(c)
-			if err == nil {
-				err = os.MkdirAll(filepath.Join(config.HomeDir(), "checkpoints", a.sess.ID), 0700)
-			}
-			if err == nil {
-				err = tools.WriteFileAtomic(filepath.Join(config.HomeDir(), "checkpoints", a.sess.ID, id+".json"), data, 0600, true)
-			}
-		}
+		delta, err := changes()
 		if err != nil {
-			a.ui.Error("Checkpoint failed: " + err.Error())
+			a.ui.Error("Checkpoint skipped: " + err.Error())
 			return
 		}
-		files := a.points()
-		for _, f := range files[min(len(files), 20):] {
-			_ = os.Remove(f)
-		}
+		c.Files = delta
+		a.saveCheckpoint(c)
+	}
+}
+
+func (a *App) saveCheckpoint(c checkpoint) {
+	c.Count = len(c.Files.Before)
+	if c.Count == 0 {
+		return
+	}
+	dir := filepath.Join(config.HomeDir(), "checkpoints", a.sess.ID)
+	id := time.Now().Format("20060102-150405.000000000")
+	data, err := json.Marshal(c)
+	if err == nil {
+		err = os.MkdirAll(dir, 0700)
+	}
+	if err == nil {
+		err = tools.WriteFileAtomic(filepath.Join(dir, id+".json"), data, 0600, true)
+	}
+	if err != nil {
+		a.ui.Error("Checkpoint failed: " + err.Error())
+		return
+	}
+	files := a.points()
+	for _, f := range files[min(len(files), 20):] {
+		_ = os.Remove(f)
 	}
 }
 
@@ -179,22 +182,52 @@ func (a *App) watchMutations() func() {
 	active := a.agent
 	journal := active.Journal
 	state := a.checkpointState()
+	var mu sync.Mutex
+	var nativeRun string
 	var finish func()
+	// A previous turn's pending check can run without another tool call.
+	if active.Verify != nil && active.Verification.Pending() {
+		finish = a.startCheckpoint(state)
+	}
 	active.Journal = func(e agent.ToolActivity) error {
 		if journal != nil {
 			if err := journal(e); err != nil {
 				return err
 			}
 		}
-		if e.State == agent.ToolRunning && finish == nil {
-			finish = a.startCheckpoint(state)
+		if e.State != agent.ToolRunning {
+			return nil
 		}
+		// Parallel writers must agree on the capture mode before committing.
+		mu.Lock()
+		defer mu.Unlock()
+		if finish != nil || a.sess.PlanMode || a.perm.Mode == permissions.ReadOnly {
+			return nil
+		}
+		name := tools.CanonicalName(e.Name)
+		if (name == "edit" || name == "write") && e.RunID != "" &&
+			active.Files != nil && active.Files == a.files && active.Verify == nil &&
+			(a.jobs == nil || !a.jobs.RunningAfter(0)) {
+			nativeRun = e.RunID
+			return nil
+		}
+		// Shell, writable delegates, verification and other unknown effects
+		// need a full baseline, including any earlier edits in this run.
+		finish = a.startFullCheckpoint(state, nativeRun)
 		return nil
 	}
 	return func() {
 		active.Journal = journal
 		if finish != nil {
 			finish()
+		} else if nativeRun != "" {
+			edits, err := a.files.NativeChanges(nativeRun, config.HomeDir())
+			if err != nil {
+				a.ui.Error("Checkpoint skipped: " + err.Error())
+				return
+			}
+			state.Files = edits
+			a.saveCheckpoint(state)
 		}
 	}
 }

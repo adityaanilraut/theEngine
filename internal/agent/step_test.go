@@ -252,7 +252,7 @@ func TestModelUsageSnapshots(t *testing.T) {
 	before := a.Stats()
 	a.Model = "second"
 	a.recordUsage(llm.Usage{PromptTokens: 80})
-	a.recordUsage(llm.Usage{PromptTokens: 100, Cost: 2})
+	a.recordUsage(llm.Usage{PromptTokens: 100, Cost: new(2.0)})
 	after := a.Stats()
 	if len(before.Unpriced) != 1 || after.Unpriced["first"].Input != 40 || after.Unpriced["second"].Input != 80 || after.Cost != 2 {
 		t.Fatalf("before=%+v after=%+v", before, after)

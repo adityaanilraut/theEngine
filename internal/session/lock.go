@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/adityaanilraut/theEngine/internal/filelock"
 )
 
 var (
@@ -44,7 +46,10 @@ func (s *Session) acquire() error {
 	if err != nil {
 		return err
 	}
-	if err := lockFile(f); err != nil {
+	if err := filelock.Try(f); err != nil {
+		if errors.Is(err, filelock.ErrBusy) {
+			err = ErrLocked
+		}
 		f.Close()
 		return fmt.Errorf("session %s: %w", s.ID, err)
 	}

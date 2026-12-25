@@ -118,6 +118,8 @@ type AgentMonitor interface {
 }
 
 type AgentRun struct {
+	Parent                                  string
+	Depth                                   int
 	ID, Profile, Description, Model, Prompt string
 	Background                              bool
 	Cancel                                  context.CancelFunc

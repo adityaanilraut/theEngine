@@ -39,7 +39,7 @@ func (a *Agent) Tokens() int {
 }
 
 func (a *Agent) estimateRequest() int {
-	return estimate(a.Messages) + toolTokens(a.toolDefs())
+	return estimate(a.Messages) + toolTokens(a.toolDefs()) + (len(a.memory)+len(a.project))/4
 }
 
 func toolTokens(defs []llm.ToolDef) int {
@@ -62,7 +62,7 @@ func (a *Agent) InputBudget() int {
 func estimate(msgs []llm.Message) int {
 	n := 0
 	for _, m := range msgs {
-		n += (len(m.Content)+len(m.ReasoningContent))/4 + 4 + len(m.Images)*1000
+		n += (len(m.Content)+len(m.ReasoningContent)+len(m.ProjectHint))/4 + 4 + len(m.Images)*1000
 		for _, tc := range m.ToolCalls {
 			n += (len(tc.Function.Name) + len(tc.Function.Arguments)) / 4
 		}
@@ -85,9 +85,16 @@ func isUserPrompt(m llm.Message) bool {
 	return m.Role == "user" && !(len(m.Images) > 0 && strings.HasPrefix(m.Content, toolImagePrefix))
 }
 
-// Pins keep user instructions independent of summaries. A long run may
-// compact the exchanges between the latest correction and the latest tool.
+type correction struct {
+	at   int
+	text string
+}
+
+// Keep the active request, recent corrections and unresolved checks independent
+// of the model-generated summary.
 type contextPins struct {
+	earlier       []correction
+	failures      string
 	prompt, steer llm.Message
 	at, steerAt   int
 }
@@ -133,7 +140,8 @@ func (a *Agent) compact(ctx context.Context, pins *contextPins, overflow bool) e
 	}
 	var b strings.Builder
 	summarized := 0
-	for i, m := range a.Messages[1:cut] {
+	view := compactReads(a.Messages, last)
+	for i, m := range view[1:cut] {
 		if i+1 == pins.steerAt && m.Content == pins.steer.Content {
 			continue
 		}
@@ -173,7 +181,7 @@ func (a *Agent) compact(ctx context.Context, pins *contextPins, overflow bool) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if usage.PromptTokens > 0 || usage.CompletionTokens > 0 || usage.Cost > 0 {
+	if usage.PromptTokens > 0 || usage.CompletionTokens > 0 || usage.Cost != nil {
 		a.recordUsage(usage)
 	}
 	if summary.FinishReason == "length" || len(summary.ToolCalls) > 0 || strings.TrimSpace(summary.Content) == "" {
@@ -192,6 +200,9 @@ func (a *Agent) compact(ctx context.Context, pins *contextPins, overflow bool) e
 			summaryMsg += "\n\n[Current plan]" + plan
 		}
 	}
+	if pins.failures != "" {
+		summaryMsg += "\n\n[Checks still failing at compaction]\n" + pins.failures
+	}
 	first := llm.Message{Role: "user", Content: summaryMsg}
 	at := promptAt - cut + 2
 	if promptAt < cut {
@@ -199,11 +210,16 @@ func (a *Agent) compact(ctx context.Context, pins *contextPins, overflow bool) e
 		first.Images = prompt.Images
 		at = 1
 	}
+	for _, c := range pins.earlier {
+		if c.at < cut && c.text != "" {
+			first.Content += "\n\n[Earlier user correction]\n" + c.text
+		}
+	}
 	if pins.steerAt > 0 && pins.steerAt < cut {
 		first.Content += "\n\n" + pins.steer.Content
 		first.Images = slices.Concat(first.Images, pins.steer.Images)
 	}
-	suffix := a.Messages[cut:]
+	suffix := view[cut:]
 	if suffix[0].Role == "user" {
 		// Keep consecutive user content in one message for provider compatibility.
 		first.Content += "\n\n" + suffix[0].Content
@@ -213,11 +229,24 @@ func (a *Agent) compact(ctx context.Context, pins *contextPins, overflow bool) e
 			at--
 		}
 	}
+	dropped := len(a.Messages) - (2 + len(suffix))
+	for i := range pins.earlier {
+		pins.earlier[i].at = max(1, pins.earlier[i].at-dropped)
+	}
 	if pins.steerAt > 0 {
-		dropped := len(a.Messages) - (2 + len(suffix))
 		pins.steerAt = max(1, pins.steerAt-dropped)
 	}
 	pins.at = at
+	// Compaction already changes the prefix. Promote the latest overview
+	// and drop obsolete task hints from the retained window.
+	for _, m := range a.Messages {
+		if m.ProjectHint != "" {
+			a.project = m.ProjectHint
+		}
+	}
+	for i := range suffix {
+		suffix[i].ProjectHint = ""
+	}
 	a.Messages = append([]llm.Message{a.Messages[0], first}, suffix...)
 	a.usage, a.usageAt = 0, 0
 	a.updateSnapshot()

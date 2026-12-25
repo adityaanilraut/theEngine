@@ -80,6 +80,7 @@ type responseResult struct {
 	} `json:"incomplete_details"`
 	Output []json.RawMessage `json:"output"`
 	Usage  struct {
+		Cost          *float64                 `json:"cost"`
 		Input         int                      `json:"input_tokens"`
 		Output        int                      `json:"output_tokens"`
 		Details       *PromptTokensDetails     `json:"input_tokens_details"`
@@ -149,6 +150,7 @@ func readResponse(r io.Reader, isJSON bool, onText func(string), start func()) (
 func (r responseResult) finish(onText func(string), start func()) (Message, Usage, error) {
 	msg := Message{Role: "assistant", FinishReason: "stop"}
 	usage := Usage{
+		Cost:                    r.Usage.Cost,
 		PromptTokens:            r.Usage.Input,
 		CompletionTokens:        r.Usage.Output,
 		PromptTokensDetails:     r.Usage.Details,

@@ -5,6 +5,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -23,6 +24,7 @@ import (
 	"github.com/adityaanilraut/theEngine/internal/llm"
 	"github.com/adityaanilraut/theEngine/internal/lsp"
 	"github.com/adityaanilraut/theEngine/internal/mcp"
+	"github.com/adityaanilraut/theEngine/internal/orchestration"
 	"github.com/adityaanilraut/theEngine/internal/permissions"
 	"github.com/adityaanilraut/theEngine/internal/protect"
 	"github.com/adityaanilraut/theEngine/internal/session"
@@ -33,30 +35,37 @@ import (
 )
 
 type App struct {
-	reviewedTree   string
-	reviewedPatch  [32]byte
-	cfg            config.Config
-	version        string
-	llm            *llm.Client
-	ui             ui.Frontend
-	workspace      ui.Workspace
-	perm           *permissions.Permissions
-	jobs           *tools.Jobs
-	priorJobID     int
-	files          *tools.Workspace
-	goal           *automation.Tracker
-	todos          *tools.TodoStore
-	tools          []*tools.Tool // shared by the main agent and subagents
-	skills         []skills.Skill
-	prompts        []PromptTemplate
-	mcp            []*mcp.Client
-	agent          *agent.Agent
-	sess           *session.Session
-	verbose        bool
-	interactive    bool
-	enableTodos    bool
-	finalOnly      bool
-	pendingContext []string
+	team              *orchestration.Registry
+	reviewedTree      string
+	reviewedPatch     [32]byte
+	cfg               config.Config
+	version           string
+	llm               *llm.Client
+	configured        *llm.Client
+	configuredWindows map[string]int
+	initialModel      string
+	connectionName    string
+	children          childUsage
+	ui                ui.Frontend
+	workspace         ui.Workspace
+	perm              *permissions.Permissions
+	jobs              *tools.Jobs
+	priorJobID        int
+	files             *tools.Workspace
+	goal              *automation.Tracker
+	todos             *tools.TodoStore
+	tools             []*tools.Tool // shared by the main agent and subagents
+	skills            []skills.Skill
+	prompts           []PromptTemplate
+	mcp               []*mcp.Client
+	agent             *agent.Agent
+	sess              *session.Session
+	verbose           bool
+	interactive       bool
+	enableTodos       bool
+	finalOnly         bool
+	pendingContext    []string
+	memory            projectMemory
 
 	mu       sync.Mutex
 	cancel   context.CancelFunc // cancels the running turn
@@ -73,15 +82,14 @@ func New(cfg config.Config, u ui.Frontend, interactive bool, version string) *Ap
 		cfg:         cfg,
 		version:     version,
 		ui:          u,
-		llm:         &llm.Client{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, MaxRetries: cfg.MaxRetries, HTTP: llm.DefaultHTTPClient()},
+		llm:         newModelClient(cfg, cfg.BaseURL, cfg.APIKey),
 		perm:        &permissions.Permissions{Mode: cfg.Permission, Allow: cfg.Allow, Deny: cfg.Deny},
 		interactive: interactive,
 	}
+	app.configured, app.initialModel = app.llm, cfg.Model
 	if interactive {
 		app.perm.Ask = u.Ask
 		app.workspace, _ = u.(ui.Workspace)
-	}
-	if interactive {
 		app.skills = skills.Load(skillDirs()...)
 	} else {
 		app.skills = skills.Load(projectSkillDirs()...)
@@ -213,6 +221,7 @@ func (app *App) Close() {
 }
 
 type subagentOptions struct {
+	member   member
 	ReadOnly bool
 	Model    string
 	MaxSteps int
@@ -239,7 +248,7 @@ func (app *App) newAgent(sub bool, log func(string), opts subagentOptions) *agen
 	planning := app.sess != nil && app.sess.PlanMode
 	readonly := planning || opts.ReadOnly || app.perm.Mode == permissions.ReadOnly
 	ts, todoStore := app.agentTools(toolScope{
-		child: sub, planning: planning, readonly: readonly, allow: opts.Tools,
+		member: opts.member, child: sub, planning: planning, readonly: readonly, allow: opts.Tools,
 	}, log)
 	verify, stopChecks := app.agentChecks(sub, readonly, todoStore, log)
 	model := app.cfg.Model
@@ -261,7 +270,10 @@ func (app *App) newAgent(sub bool, log func(string), opts subagentOptions) *agen
 
 	cacheKey := ""
 	if app.sess != nil {
-		cacheKey = app.sess.ID
+		// Fresh sessions in one project share routing affinity. Providers
+		// still require an exact prefix. Keep local paths out of the key.
+		sum := sha256.Sum256([]byte(filepath.Clean(app.sess.Dir)))
+		cacheKey = fmt.Sprintf("theengine-%x", sum[:16])
 		if sub {
 			if readonly {
 				cacheKey += ":sub-ro"
@@ -271,8 +283,9 @@ func (app *App) newAgent(sub bool, log func(string), opts subagentOptions) *agen
 		}
 	}
 
-	return &agent.Agent{
+	a := &agent.Agent{
 		LLM:             app.llm,
+		ProjectContext:  projectContext,
 		Model:           model,
 		ReasoningEffort: app.cfg.ReasoningEffort,
 		CacheKey:        cacheKey,
@@ -285,12 +298,17 @@ func (app *App) newAgent(sub bool, log func(string), opts subagentOptions) *agen
 		Perm:            perm,
 		MaxSteps:        maxSteps,
 		MaxTokens:       app.cfg.MaxTokens,
-		ContextWindow:   app.cfg.ContextWindow,
+		ContextWindow:   app.modelWindow(app.llm, model),
 		Verbose:         app.verbose,
 		Log:             log,
 		StopChecks:      stopChecks,
 		Verify:          verify,
 	}
+	a.SetMemory(app.memory.prompt())
+	if app.team != nil {
+		bindInbox(a, app.team, cmp.Or(opts.member.id, orchestration.Main))
+	}
+	return a
 }
 
 func (app *App) verifyCheck(log func(string)) agent.StopCheck {
@@ -299,7 +317,11 @@ func (app *App) verifyCheck(log func(string)) agent.StopCheck {
 		if !state.EditedSinceVerify {
 			return "", nil
 		}
-		for _, cmd := range verificationCommands(cmds, state.EditedFiles) {
+		checks, reused := remainingChecks(cmds, state.EditedFiles, state.RootCommands)
+		if log != nil && reused > 0 {
+			log(fmt.Sprintf("  ✓ %d check(s) already passed", reused))
+		}
+		for _, cmd := range checks {
 			cmd = strings.TrimSpace(cmd)
 			if cmd == "" {
 				continue
@@ -331,6 +353,10 @@ func (app *App) Load(s *session.Session) error {
 	if app.sess != nil && s.ID == app.sess.ID {
 		s = app.sess
 	}
+	target, err := app.sessionTarget(s)
+	if err != nil {
+		return err
+	}
 	if err := s.Acquire(); err != nil {
 		return err
 	}
@@ -344,11 +370,39 @@ func (app *App) Load(s *session.Session) error {
 		}
 		return err
 	}
+	team, err := app.openTeam(s.ID, target)
+	if err != nil {
+		if app.sess != s {
+			s.Release()
+		}
+		return err
+	}
+	// A confirmed migration must survive exit even if the user sends no prompt.
+	if s.Revision > 0 && (s.Connection != target.ref || s.Endpoint != target.fingerprint()) {
+		oldRef, oldEndpoint := s.Connection, s.Endpoint
+		s.Connection, s.Endpoint = target.ref, target.fingerprint()
+		if err := s.Save(); err != nil {
+			s.Connection, s.Endpoint = oldRef, oldEndpoint
+			if app.sess != s {
+				s.Release()
+			}
+			return err
+		}
+	}
+	files.SetAllowExternalReads(app.cfg.AllowExternalReads)
 	app.files = files
 	if app.sess != nil && app.sess != s {
 		app.sess.Release()
 	}
 	app.sess = s
+	app.team = team
+	app.memory = projectMemory{path: memoryPath(s.Dir)}
+	if err := app.memory.load(); err != nil {
+		app.ui.Error("Project memory unavailable: " + err.Error())
+	}
+	app.llm, app.connectionName = target.client, target.name
+	s.Connection, s.Model, s.Endpoint = target.ref, target.model, target.fingerprint()
+	app.cfg.Model = target.model
 	if monitor, ok := app.workspace.(ui.AgentMonitor); ok {
 		monitor.AgentMode(true, !s.PlanMode && app.perm.Mode != permissions.ReadOnly)
 	}
@@ -363,7 +417,8 @@ func (app *App) Load(s *session.Session) error {
 	app.agent.ToolDisplay = app.workspace != nil
 	app.agent.Journal = app.journal
 	if app.jobs != nil {
-		app.agent.Notices = app.jobs.Notices
+		app.agent.Notices = app.jobs.Pending
+		app.agent.GoalBusy = func() bool { return app.jobs.RunningAfter(app.priorJobID) }
 	}
 	app.agent.Verification = agent.VerificationState(s.Verification)
 	if s.LastOutcome == "running" {
@@ -393,12 +448,8 @@ func (app *App) Load(s *session.Session) error {
 		history = history[1:]
 	}
 	app.agent.Messages = append(app.agent.Messages, history...)
-	stats := agent.UsageStats(s.Usage)
-	// Older sessions stored only aggregate counts. Attribute them once on load.
-	if !stats.HasCost && stats.Unpriced == nil && stats.PromptTokens+stats.CompletionTokens > 0 {
-		stats.Unpriced = map[string]llm.TokenCounts{cmp.Or(s.Model, app.agent.Model): {Input: stats.PromptTokens, Cached: stats.CachedTokens, Output: stats.CompletionTokens}}
-	}
-	app.agent.RestoreStats(stats)
+	app.agent.RestoreStats(savedUsage(s))
+	app.children.load(s)
 	app.refreshGitStatus()
 	app.pushStatus()
 	return nil
@@ -492,13 +543,13 @@ func (app *App) pushStatus() {
 	if app.agent == nil {
 		return
 	}
-	stats := app.agent.Stats()
+	stats := app.children.total(app.agent.Stats())
 	cost, _, _, hasCost := estimateCost(app.agent.Model, stats, app.cfg.Pricing)
 
 	app.ui.Status(ui.Status{
 		Plan:       app.sess != nil && app.sess.PlanMode,
 		Permission: app.permissionLabel(),
-		Model:      app.agent.Model,
+		Model:      app.modelLabel(),
 
 		Tokens:      app.agent.Tokens(),
 		ContextSize: app.agent.ContextWindow,
@@ -524,11 +575,16 @@ func (app *App) Commands() []ui.Command {
 
 // Turn runs one user message through the main agent and saves the session.
 func (app *App) Turn(input string) error {
-	return app.turn(input, true)
+	return app.TurnWithStdin(input, "")
+}
+
+// TurnWithStdin keeps literal pipeline data separate from authored @references.
+func (app *App) TurnWithStdin(input, stdin string) error {
+	return app.turn(input, stdin, true)
 }
 
 // Only typed input can attach local files or consume queued shell output.
-func (app *App) turn(input string, typed bool) error {
+func (app *App) turn(input, stdin string, typed bool) error {
 	ctx, done, err := app.begin()
 	if err != nil {
 		return err
@@ -538,11 +594,14 @@ func (app *App) turn(input string, typed bool) error {
 	defer app.watchMutations()()
 	var images []llm.Image
 	if typed {
+		input, images = expandAtFiles(input, app.ui.Log, app.files)
+		if stdin != "" {
+			input = strings.TrimSpace(input + "\n\n" + stdin)
+		}
 		if len(app.pendingContext) > 0 {
 			input = strings.Join(app.pendingContext, "\n\n") + "\n\n" + input
 			app.pendingContext = nil
 		}
-		input, images = expandAtFiles(input, app.ui.Log, app.files)
 	}
 	active := app.agent
 	var idle func()
@@ -625,6 +684,9 @@ func (app *App) turn(input string, typed bool) error {
 		app.priorJobID = app.jobs.LastID()
 	}
 	answer, err := active.RunWithImages(ctx, input, images)
+	if err != nil && app.jobs != nil {
+		app.jobs.StopAttached(app.priorJobID)
+	}
 	if err != nil && app.goal != nil {
 		state := app.goal.Snapshot()
 		if state.Status == "active" {
@@ -678,6 +740,14 @@ func (app *App) queueInput(ctx context.Context, active *agent.Agent, line string
 		return
 	}
 	switch {
+	case app.teamCommand(line):
+		return
+	case line == "/memory" || strings.HasPrefix(line, "/memory "):
+		app.ui.Log("Use /memory after the active turn finishes.")
+		return
+	case line == "/model" || strings.HasPrefix(line, "/model "):
+		app.ui.Log("Open /model after the active turn finishes.")
+		return
 	case line == "/goal pause" && app.goal.Snapshot().Status == "active":
 		app.Interrupt()
 		return
@@ -790,6 +860,27 @@ func (app *App) save() error {
 }
 
 var goPackagePath = regexp.MustCompile("^[A-Za-z0-9_./-]+$")
+
+// Only reuse a configured prefix matching the tail of uninterrupted successful
+// root commands. A full Go suite already passed also covers the optional focus.
+func remainingChecks(commands, changed, passed []string) ([]string, int) {
+	match := func(checks []string) int {
+		for n := min(len(checks), len(passed)); n > 0; n-- {
+			if slices.Equal(checks[:n], passed[len(passed)-n:]) {
+				return n
+			}
+		}
+		return 0
+	}
+	checks := verificationCommands(commands, changed)
+	if len(checks) > len(commands) {
+		if n := match(commands); slices.Contains(commands[:n], "go test ./...") {
+			return commands[n:], n
+		}
+	}
+	n := match(checks)
+	return checks[n:], n
+}
 
 // Only specialize an explicitly configured Go suite. Keep its original place
 // in the command sequence and always run the full suite after focused checks.

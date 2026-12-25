@@ -19,11 +19,20 @@ import (
 // Workspace belongs to one session. The history file is separate from the
 // model transcript, so compaction cannot discard an undo point.
 type Workspace struct {
-	isolated bool
-	roots    []string
-	history  string
-	mu       sync.Mutex
-	changes  []Change
+	isolated           bool
+	allowExternalReads bool
+	roots              []string
+	history            string
+	mu                 sync.Mutex
+	changes            []Change
+}
+
+// SetAllowExternalReads allows read-only tools (read, list_dir, glob, grep)
+// to access non-sensitive paths outside the workspace roots.
+func (w *Workspace) SetAllowExternalReads(allow bool) {
+	if w != nil {
+		w.allowExternalReads = allow
+	}
 }
 
 func OpenWorkspace(history string, extra ...string) (*Workspace, error) {
@@ -65,6 +74,10 @@ func openAt(history, root string, extra ...string) (*Workspace, error) {
 // Resolve follows the deepest existing ancestor, including for new files.
 // A broken symlink is not a missing directory.
 func (w *Workspace) Resolve(name string) (string, error) {
+	return w.resolve(name, false)
+}
+
+func (w *Workspace) resolve(name string, allowExternal bool) (string, error) {
 	if !filepath.IsAbs(name) {
 		name = filepath.Join(w.roots[0], name)
 	}
@@ -102,6 +115,12 @@ func (w *Workspace) Resolve(name string) (string, error) {
 			return path, nil
 		}
 	}
+	if allowExternal {
+		if protect.Sensitive(path) {
+			return "", fmt.Errorf("protected path: %s", name)
+		}
+		return path, nil
+	}
 	return "", fmt.Errorf("permission denied: %q is outside the workspace", name)
 }
 
@@ -109,8 +128,11 @@ func (w *Workspace) Resolve(name string) (string, error) {
 func (w *Workspace) Bind(call *PreparedCall) error {
 	var args struct{ Path, Cwd string }
 	canon := CanonicalName(call.Tool.Name)
+	readOnly := false
 	switch canon {
-	case "read", "write", "edit", "list_dir", "glob", "grep", "bash", "lsp":
+	case "read", "list_dir", "glob", "grep":
+		readOnly = true
+	case "write", "edit", "bash", "lsp":
 	default:
 		return nil
 	}
@@ -121,7 +143,7 @@ func (w *Workspace) Bind(call *PreparedCall) error {
 	if canon == "bash" {
 		name = args.Cwd
 	}
-	path, err := w.Resolve(name)
+	path, err := w.resolve(name, readOnly && w.allowExternalReads)
 	if err != nil {
 		return err
 	}

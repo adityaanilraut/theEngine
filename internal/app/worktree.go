@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/adityaanilraut/theEngine/internal/permissions"
 	"github.com/adityaanilraut/theEngine/internal/protect"
 	"github.com/adityaanilraut/theEngine/internal/session"
+	"github.com/adityaanilraut/theEngine/internal/skills"
 	"github.com/adityaanilraut/theEngine/internal/tools"
 )
 
@@ -44,7 +46,7 @@ func treePath(id string) string {
 	return dir
 }
 
-func (a *App) isolate(child *session.Session, sub *agent.Agent) (string, error) {
+func (a *App) isolate(child *session.Session, sub *agent.Agent, scope toolScope) (string, error) {
 	dir := treePath(child.ID)
 	if child.WorktreeBase == "" {
 		prefix, err := gitRun(child.Dir, "", nil, "rev-parse", "--show-prefix")
@@ -71,7 +73,24 @@ func (a *App) isolate(child *session.Session, sub *agent.Agent) (string, error) 
 		return "", err
 	}
 	sub.Files = files
-	sub.Messages[0].Content = strings.Replace(sub.Messages[0].Content, "Working directory: "+child.Dir, "Working directory: "+dir, 1) + "\nWork only in this detached worktree. Leave changes for parent review."
+	// Rebuild project-derived context from the checkout, including on resume.
+	dirs := projectSkillDirs()
+	if a.interactive {
+		dirs = skillDirs()
+	}
+	for i, path := range dirs {
+		if !filepath.IsAbs(path) {
+			dirs[i] = filepath.Join(dir, path)
+		}
+	}
+	catalog := skills.Load(dirs...)
+	sub.Tools = slices.DeleteFunc(sub.Tools, func(t *tools.Tool) bool {
+		return t.Name == "skill" || strings.HasPrefix(t.Name, "mcp__") || t.Name == "tool_search"
+	})
+	if tool := skills.Tool(catalog); len(catalog) > 0 && scope.includes(tool) {
+		sub.Tools = append(sub.Tools, tool)
+	}
+	sub.Messages[0].Content = a.promptAt(true, scope.readonly, dir, catalog) + "\nWork only in this detached worktree. Leave changes for parent review."
 	return dir, nil
 }
 

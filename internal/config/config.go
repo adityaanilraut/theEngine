@@ -20,6 +20,8 @@ import (
 const DefaultModel = "gpt-6-luna"
 
 type Profile struct {
+	TokenBudget  int      `json:"token_budget,omitempty"`
+	Timeout      int      `json:"timeout_seconds,omitempty"`
 	Instructions string   `json:"instructions,omitempty"`
 	Model        string   `json:"model,omitempty"`
 	Readonly     bool     `json:"readonly,omitempty"`
@@ -37,40 +39,52 @@ type ModelPricing struct {
 // Config is merged from defaults, OPENAI_* env vars, ~/.theengine/config.json,
 // trusted ./.theengine/config.json, THEENGINE_* env vars and finally flags.
 type Config struct {
-	Sandbox         protect.Policy          `json:"sandbox"`
-	LSP             bool                    `json:"lsp"`
-	BaseURL         string                  `json:"base_url"`
-	APIKey          string                  `json:"api_key"` // may reference env vars, e.g. "$GROQ_API_KEY"
-	Model           string                  `json:"model"`
-	Profiles        map[string]Profile      `json:"profiles,omitempty"`
-	SubagentModel   string                  `json:"subagent_model,omitempty"`
-	ReasoningEffort string                  `json:"reasoning_effort"`
-	MaxTokens       int                     `json:"max_tokens"`
-	ContextWindow   int                     `json:"context_window"`
-	MaxSteps        int                     `json:"max_steps"`
-	MaxRetries      int                     `json:"max_retries"`
-	Permission      string                  `json:"permission"`               // allow, ask (default) or readonly
-	ShiftTabMode    string                  `json:"shift_tab_mode,omitempty"` // "cycle" (default: ask -> plan -> allow) or "plan"
-	Pricing         map[string]ModelPricing `json:"pricing,omitempty"`
-	Allow           []string                `json:"allow"`
-	Deny            []string                `json:"deny"`
-	Verify          []string                `json:"verify,omitempty"` // shell commands run on stop after file edits
-	SearchURL       string                  `json:"search_url,omitempty"`
-	WorkspaceDirs   []string                `json:"workspace_dirs,omitempty"`
-	MCPServers      map[string]mcp.Server   `json:"mcp_servers"`
+	MaxAgents        int  `json:"max_agents,omitempty"`
+	MaxAgentDepth    int  `json:"max_agent_depth,omitempty"`
+	AgentTokenBudget int  `json:"agent_token_budget,omitempty"`
+	AgentTimeout     int  `json:"agent_timeout_seconds,omitempty"`
+	PeerMessaging    bool `json:"peer_messaging,omitempty"`
+	// Explicit project and command-line overrides take priority over a user default.
+	ProviderOverride    bool                    `json:"-"`
+	ModelOverride       bool                    `json:"-"`
+	Sandbox             protect.Policy          `json:"sandbox"`
+	LSP                 bool                    `json:"lsp"`
+	BaseURL             string                  `json:"base_url"`
+	APIKey              string                  `json:"api_key"` // may reference env vars, e.g. "$GROQ_API_KEY"
+	Model               string                  `json:"model"`
+	Profiles            map[string]Profile      `json:"profiles,omitempty"`
+	SubagentModel       string                  `json:"subagent_model,omitempty"`
+	ReasoningEffort     string                  `json:"reasoning_effort"`
+	MaxTokens           int                     `json:"max_tokens"`
+	ContextWindow       int                     `json:"context_window"`
+	ModelContextWindows map[string]int          `json:"model_context_windows,omitempty"`
+	StreamIdleSeconds   int                     `json:"stream_idle_timeout_seconds"`
+	MaxSteps            int                     `json:"max_steps"`
+	MaxRetries          int                     `json:"max_retries"`
+	Permission          string                  `json:"permission"`               // allow, ask (default) or readonly
+	ShiftTabMode        string                  `json:"shift_tab_mode,omitempty"` // "cycle" (default: ask -> plan -> allow) or "plan"
+	Pricing             map[string]ModelPricing `json:"pricing,omitempty"`
+	Allow               []string                `json:"allow"`
+	Deny                []string                `json:"deny"`
+	Verify              []string                `json:"verify,omitempty"` // shell commands run on stop after file edits
+	SearchURL           string                  `json:"search_url,omitempty"`
+	WorkspaceDirs       []string                `json:"workspace_dirs,omitempty"`
+	AllowExternalReads  bool                    `json:"allow_external_reads,omitempty"`
+	MCPServers          map[string]mcp.Server   `json:"mcp_servers"`
 }
 
 // LoadWithTrust asks about project settings before expanding any project
 // environment references. The decision applies only to the bytes reviewed.
 func LoadWithTrust(approve func(project Config) bool) (Config, error) {
 	cfg := Config{
-		BaseURL:       cmp.Or(os.Getenv("OPENAI_BASE_URL"), "https://api.openai.com/v1"),
-		APIKey:        os.Getenv("OPENAI_API_KEY"),
-		Model:         DefaultModel,
-		ContextWindow: 300000,
-		MaxSteps:      200,
-		MaxRetries:    4,
-		Permission:    permissions.Ask,
+		BaseURL:           cmp.Or(os.Getenv("OPENAI_BASE_URL"), "https://api.openai.com/v1"),
+		APIKey:            os.Getenv("OPENAI_API_KEY"),
+		Model:             DefaultModel,
+		ContextWindow:     300000,
+		StreamIdleSeconds: 120,
+		MaxSteps:          200,
+		MaxRetries:        4,
+		Permission:        permissions.Ask,
 	}
 	userPath := filepath.Join(HomeDir(), "config.json")
 	if err := cfg.readFile(userPath, nil); err != nil {
@@ -97,6 +111,8 @@ func LoadWithTrust(approve func(project Config) bool) (Config, error) {
 	} else if sameEndpoint(userURL, cfg.BaseURL) {
 		cfg.APIKey = cmp.Or(os.Getenv("THEENGINE_API_KEY"), cfg.APIKey)
 	}
+	cfg.ProviderOverride = cfg.ProviderOverride || os.Getenv("THEENGINE_BASE_URL") != "" || os.Getenv("THEENGINE_API_KEY") != ""
+	cfg.ModelOverride = cfg.ModelOverride || os.Getenv("THEENGINE_MODEL") != ""
 	cfg.SearchURL = cmp.Or(os.Getenv("THEENGINE_SEARCH_URL"), cfg.SearchURL)
 	cfg.Model = cmp.Or(os.Getenv("THEENGINE_MODEL"), cfg.Model)
 	cfg.SubagentModel = cmp.Or(os.Getenv("THEENGINE_SUBAGENT_MODEL"), cfg.SubagentModel)
@@ -116,8 +132,8 @@ func (cfg *Config) readFile(path string, review func(Config) bool) error {
 	if err != nil {
 		return err
 	}
+	var project Config
 	if review != nil {
-		var project Config
 		if err := json.Unmarshal(data, &project); err != nil {
 			return err
 		}
@@ -139,6 +155,8 @@ func (cfg *Config) readFile(path string, review func(Config) bool) error {
 	}
 	if review != nil {
 		cfg.Sandbox = previousSandbox
+		cfg.ProviderOverride = raw.APIKey != nil || project.BaseURL != ""
+		cfg.ModelOverride = project.Model != ""
 	}
 	cfg.Deny = mergeUnique(previousDeny, cfg.Deny)
 	if raw.APIKey != nil {
@@ -150,8 +168,11 @@ func (cfg *Config) readFile(path string, review func(Config) bool) error {
 }
 
 func (cfg Config) validate() error {
+	if cfg.MaxAgents < 0 || cfg.MaxAgents > 64 || cfg.MaxAgentDepth < 0 || cfg.MaxAgentDepth > 8 || cfg.AgentTimeout < 0 || cfg.AgentTimeout > 86400 || cfg.AgentTokenBudget < 0 {
+		return errors.New("invalid agent limits (max_agents 0–64, max_agent_depth 0–8, agent_timeout_seconds 0–86400, nonnegative token budget)")
+	}
 	for name, profile := range cfg.Profiles {
-		if strings.TrimSpace(name) == "" || name == "coder" || name == "explore" || name == "plan" || name == "research" || profile.MaxSteps < 0 {
+		if strings.TrimSpace(name) == "" || name == "coder" || name == "explore" || name == "plan" || name == "research" || profile.MaxSteps < 0 || profile.TokenBudget < 0 || profile.Timeout < 0 || profile.Timeout > 86400 {
 			return fmt.Errorf("invalid or reserved agent profile %q", name)
 		}
 	}
@@ -164,6 +185,14 @@ func (cfg Config) validate() error {
 	case "", "cycle", "plan":
 	default:
 		return fmt.Errorf("shift_tab_mode must be \"cycle\" or \"plan\", got %q", cfg.ShiftTabMode)
+	}
+	if cfg.StreamIdleSeconds < 0 || cfg.StreamIdleSeconds > 86400 {
+		return errors.New("stream_idle_timeout_seconds must be between 0 and 86400")
+	}
+	for name, window := range cfg.ModelContextWindows {
+		if strings.TrimSpace(name) == "" || window <= 0 {
+			return fmt.Errorf("invalid context window for model %q", name)
+		}
 	}
 	for name, p := range cfg.Pricing {
 		if p.Input < 0 || p.Output < 0 || (p.Cached != nil && *p.Cached < 0) {

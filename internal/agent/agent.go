@@ -41,7 +41,14 @@ type Agent struct {
 	GoalOwner       bool
 	Files           *tools.Workspace
 	versions        tools.ReadVersions
-	Notices         func() string
+	Notices         func() (string, func())
+	Inbox           func() (string, func() error)
+	HasMail         func() bool
+	GoalBusy        func() bool
+	Budgets         []*automation.Tracker
+	ProjectContext  func(ctx context.Context, task string, recent []string, writable, automatic bool) string
+	project         string
+	memory          string
 	Todos           *tools.TodoStore // optional persistent plan preserved across compaction
 	Messages        []llm.Message    // Messages[0] is the system prompt
 	Perm            *permissions.Permissions
@@ -63,6 +70,7 @@ type Agent struct {
 	requestCancel   context.CancelCauseFunc
 	acting          bool
 	effects         Effects
+	writers         []<-chan error
 
 	// OnQueue runs with the queue locked. It must not call back into the agent.
 	OnQueue            func(steering, followUps []string, settled bool)
@@ -88,6 +96,22 @@ type Agent struct {
 	editedFiles []string
 }
 
+// SetMemory changes the request prefix without copying private project notes
+// into the saved transcript. Call only between runs.
+func (a *Agent) SetMemory(memory string) {
+	if a.memory != memory {
+		a.memory = memory
+		a.usageAt = 0
+	}
+}
+
+// SetModel invalidates the prior tokenizer's usage estimate on an idle agent.
+func (a *Agent) SetModel(client *llm.Client, model string, window int) {
+	a.LLM, a.Model, a.ContextWindow = client, model, window
+	a.usageAt = 0
+	a.updateSnapshot()
+}
+
 func (a *Agent) recordFileAccess(toolName, mainArg string, callErr error) {
 	if callErr != nil || mainArg == "" {
 		return
@@ -98,9 +122,10 @@ func (a *Agent) recordFileAccess(toolName, mainArg string, callErr error) {
 			a.readFiles = append(a.readFiles, mainArg)
 		}
 	case "write", "edit":
-		if !slices.Contains(a.editedFiles, mainArg) {
-			a.editedFiles = append(a.editedFiles, mainArg)
+		if i := slices.Index(a.editedFiles, mainArg); i >= 0 {
+			a.editedFiles = slices.Delete(a.editedFiles, i, i+1)
 		}
+		a.editedFiles = append(a.editedFiles, mainArg)
 	}
 }
 
@@ -131,10 +156,17 @@ func (a *Agent) runStopChecks(ctx context.Context, state TurnState) (string, err
 	return strings.Join(feedback, "\n\n"), nil
 }
 
+func (a *Agent) available(t *tools.Tool) *tools.Tool {
+	if a.Verify != nil {
+		return tools.WithVerification(t)
+	}
+	return t
+}
+
 func (a *Agent) tool(name string) *tools.Tool {
 	for _, t := range a.Tools {
 		if t.Matches(name) {
-			return t
+			return a.available(t)
 		}
 	}
 	return nil
@@ -148,6 +180,7 @@ func (a *Agent) toolDefs() []llm.ToolDef {
 		if t.Deferred() || a.Perm.BlocksTool(t) {
 			continue
 		}
+		t = a.available(t)
 		defs = append(defs, llm.ToolDef{Type: "function", Function: llm.FunctionDef{
 			Name: t.Name, Description: t.Description, Parameters: t.Params,
 		}})

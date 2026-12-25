@@ -72,15 +72,16 @@ func run() int {
 	input := strings.TrimSpace(*prompt + " " + strings.Join(flag.Args(), " "))
 	piped := !ui.IsTerminal(os.Stdin)
 	headless := *headlessFlag || *finalOnly || input != "" || piped
+	var stdin string
 	if piped {
 		data, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "stdin:", err)
 			return 1
 		}
-		input = strings.TrimSpace(input + "\n\n" + string(data))
+		stdin = strings.TrimSpace(string(data))
 	}
-	if headless && input == "" {
+	if headless && input == "" && stdin == "" {
 		flag.Usage()
 		return 2
 	}
@@ -101,6 +102,7 @@ func run() int {
 	}
 	if *model != "" {
 		cfg.Model = *model
+		cfg.ModelOverride = true
 	}
 	if *thinking != "" {
 		cfg.ReasoningEffort = *thinking
@@ -132,8 +134,8 @@ func run() int {
 			resumed = true
 		}
 	}
-	if resumed && *model == "" && sess.Model != "" {
-		cfg.Model = sess.Model
+	if resumed && *model != "" {
+		sess.Model = *model
 	}
 
 	if *plan && !sess.PlanMode {
@@ -184,9 +186,9 @@ func run() int {
 	}
 	if *verboseLog {
 		fe.Log(fmt.Sprintf("[theengine %s] headless · model=%s · session=%s · perm=%s · cwd=%s",
-			version, cfg.Model, sess.ID, cfg.Permission, cwd))
+			version, sess.Model, sess.ID, cfg.Permission, cwd))
 	}
-	if err := a.Turn(input); err != nil {
+	if err := a.TurnWithStdin(input, stdin); err != nil {
 		fe.Error("error: " + err.Error())
 		if errors.Is(err, context.Canceled) {
 			return 130

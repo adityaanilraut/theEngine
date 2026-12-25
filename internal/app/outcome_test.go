@@ -163,7 +163,7 @@ func TestReplayKeepsOutcomesAndDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next := New(config.Config{}, view, true, "test")
+	next := New(config.Config{BaseURL: client.BaseURL}, view, true, "test")
 	defer next.Close()
 	if err := next.Load(saved); err != nil {
 		t.Fatal(err)

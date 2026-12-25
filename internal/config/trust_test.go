@@ -91,3 +91,24 @@ func TestCredentialsFollowEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectProviderOverridesAreExplicitAndTrusted(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("THEENGINE_HOME", t.TempDir())
+	for _, k := range []string{"THEENGINE_BASE_URL", "THEENGINE_API_KEY", "THEENGINE_MODEL", "OPENAI_BASE_URL"} {
+		t.Setenv(k, "")
+	}
+	// Explicit settings still win if they happen to equal the built-in values.
+	writeConfig(t, ".theengine", `{"base_url":"https://api.openai.com/v1","model":"`+DefaultModel+`"}`)
+	for _, trust := range []bool{false, true} {
+		cfg, err := LoadWithTrust(func(Config) bool { return trust })
+		if err != nil || cfg.ProviderOverride != trust || cfg.ModelOverride != trust {
+			t.Fatalf("trust=%v, overrides %v/%v: %v", trust, cfg.ProviderOverride, cfg.ModelOverride, err)
+		}
+	}
+	writeConfig(t, ".theengine", `{"permission":"ask"}`)
+	cfg, err := LoadWithTrust(func(Config) bool { return true })
+	if err != nil || cfg.ProviderOverride || cfg.ModelOverride {
+		t.Fatal("unrelated project setting disabled a default")
+	}
+}

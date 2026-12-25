@@ -3,6 +3,8 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,10 +22,12 @@ import (
 
 // Client talks to OpenAI-compatible Chat Completions and Responses endpoints.
 type Client struct {
-	BaseURL    string
-	APIKey     string
-	MaxRetries int
-	HTTP       *http.Client
+	BaseURL           string
+	APIKey            string
+	MaxRetries        int
+	HTTP              *http.Client
+	StreamIdleTimeout time.Duration
+	ContextWindows    map[string]int // immutable once the client is shared
 
 	mu                 sync.Mutex
 	toolCompat         map[string]toolReasoning
@@ -83,18 +87,47 @@ func checkModelRedirect(req *http.Request, via []*http.Request) error {
 var defaultHTTP = DefaultHTTPClient()
 
 type apiError struct {
-	status     int
-	body       string
-	retryAfter time.Duration
+	status         int
+	body           string
+	retryAfter     time.Duration
+	dailyFreeLimit bool
+	upstreamLimit  bool
 }
 
 func (e *apiError) Error() string { return fmt.Sprintf("API error %d: %s", e.status, e.body) }
 
+// isNonRetryableTransportError reports deterministic TLS/certificate failures
+// that will not resolve on retry.
+func isNonRetryableTransportError(err error) bool {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	return false
+}
+
 // ErrorSummary is the short message for an interactive model request failure.
 // The original error retains the response body for diagnostic logs.
 func ErrorSummary(err error) (string, bool) {
+	if errors.Is(err, ErrStreamIdle) {
+		return "Model stream timed out waiting for data. Retry or adjust stream_idle_timeout_seconds.", true
+	}
 	if IsContextOverflow(err) {
 		return "Context too large. Reduce attachments or start a shorter prompt with /new.", true
+	}
+	if isNonRetryableTransportError(err) {
+		return "TLS verification failed. Check system CA certificates and the endpoint URL.", true
 	}
 	if request, ok := errors.AsType[*url.Error](err); ok {
 		if request.Timeout() {
@@ -121,7 +154,27 @@ func ErrorSummary(err error) (string, bool) {
 	case http.StatusNotFound:
 		return "Model request returned HTTP 404. Check the endpoint URL and model name.", true
 	case http.StatusTooManyRequests:
-		return "The model endpoint is still rate limiting requests (HTTP 429).", true
+		message := "The model endpoint is rate limiting requests (HTTP 429)."
+		hint := "Try again later or switch models with /model."
+		switch {
+		case e.dailyFreeLimit:
+			message = "OpenRouter’s daily free-model quota is exhausted (HTTP 429)."
+			hint = "Wait for the quota to reset or choose another connection with /model."
+		case e.upstreamLimit:
+			message = "An upstream provider is rate limiting this OpenRouter model (HTTP 429)."
+			hint = "Try again later or switch with /model openrouter/free."
+		}
+		if e.retryAfter > 0 {
+			seconds := e.retryAfter / time.Second
+			if e.retryAfter%time.Second != 0 {
+				seconds++
+			}
+			if e.upstreamLimit && !e.dailyFreeLimit {
+				return fmt.Sprintf("%s Retry in %s or switch with /model openrouter/free.", message, seconds*time.Second), true
+			}
+			return fmt.Sprintf("%s Retry in %s.", message, seconds*time.Second), true
+		}
+		return message + " " + hint, true
 	default:
 		return fmt.Sprintf("Model request returned HTTP %d. Use -log for provider details.", e.status), true
 	}
@@ -177,9 +230,13 @@ func (c *Client) ChatStream(ctx context.Context, chat ChatRequest, onText, onRea
 			if ae.status != 429 && ae.status != 408 && ae.status < 500 {
 				return Message{}, Usage{}, err
 			}
+			// Never shorten a provider cooldown to fit the interactive retry budget.
+			if ae.retryAfter > time.Minute || ae.dailyFreeLimit {
+				return Message{}, Usage{}, err
+			}
 			delay = max(delay, ae.retryAfter)
 		}
-		if emitted || attempt >= c.MaxRetries {
+		if emitted || attempt >= c.MaxRetries || isNonRetryableTransportError(err) {
 			return Message{}, Usage{}, err
 		}
 		delay = min(delay, time.Minute)
@@ -210,6 +267,10 @@ type toolReasoning struct {
 	useResponses bool
 }
 
+func usesOpenAIResponsesForTools(model string) bool {
+	return model == "gpt-6" || strings.HasPrefix(model, "gpt-6-") || strings.HasPrefix(model, "gpt-6.")
+}
+
 func (req *modelRequest) routeTools(compat toolReasoning) bool {
 	switch {
 	case req.ReasoningEffort == "" && compat.allowNone:
@@ -237,12 +298,12 @@ func (c *Client) applyCompat(req *modelRequest) {
 		req.PromptCacheKey = ""
 	}
 	if len(req.Tools) > 0 && req.ReasoningEffort != "none" {
-		// Luna defaults to reasoning. Other providers may support the same
-		// model through Chat Completions, so let them advertise the restriction.
-		luna := req.Model == "gpt-6-luna" || strings.HasPrefix(req.Model, "gpt-6-luna-")
+		// GPT-6 models on OpenAI require /responses when tools and reasoning are
+		// both active. Other providers may support them through Chat Completions,
+		// so let them advertise the restriction.
 		openAI := strings.TrimRight(c.BaseURL, "/") == "https://api.openai.com/v1"
 		compat := c.toolCompat[req.Model]
-		if openAI && luna {
+		if openAI && usesOpenAIResponsesForTools(req.Model) {
 			compat.useResponses = true
 		}
 		req.routeTools(compat)
@@ -295,20 +356,59 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if hc == nil {
 		hc = defaultHTTP
 	}
-	resp, err := hc.Do(req)
+	resp, err := doWithIdleTimeout(hc, req, c.StreamIdleTimeout)
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, &apiError{
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if errors.Is(readErr, ErrStreamIdle) {
+			return nil, readErr
+		}
+		if c.APIKey != "" {
+			b = bytes.ReplaceAll(b, []byte(c.APIKey), []byte("[redacted]"))
+		}
+		failure := &apiError{
 			status:     resp.StatusCode,
 			body:       strings.TrimSpace(string(b)),
 			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
+		if failure.status == http.StatusTooManyRequests && strings.EqualFold(req.URL.Hostname(), "openrouter.ai") {
+			failure.readOpenRouterLimit(resp.Header)
+		}
+		return nil, failure
 	}
 	return resp, nil
+}
+
+// OpenRouter can nest reset headers in the error payload. Keep provider
+// text out of the terminal because it can include request data.
+func (e *apiError) readOpenRouterLimit(headers http.Header) {
+	var payload struct {
+		Error struct {
+			Message  string
+			Metadata struct {
+				Raw     string
+				Headers map[string]string
+			}
+		}
+	}
+	_ = json.Unmarshal([]byte(e.body), &payload)
+	detail := payload.Error
+	e.dailyFreeLimit = strings.Contains(strings.ToLower(detail.Message), "free-models-per-day")
+	e.upstreamLimit = strings.Contains(strings.ToLower(detail.Metadata.Raw), "rate-limited upstream")
+	reset := headers.Get("X-RateLimit-Reset")
+	if reset == "" {
+		for key, value := range detail.Metadata.Headers {
+			if strings.EqualFold(key, "X-RateLimit-Reset") {
+				reset = value
+			}
+		}
+	}
+	if ms, err := strconv.ParseInt(reset, 10, 64); err == nil {
+		e.retryAfter = max(e.retryAfter, time.Until(time.UnixMilli(ms)))
+	}
 }
 
 func (c *Client) try(ctx context.Context, path string, body []byte, onText, onReasoning func(string)) (Message, Usage, error) {
@@ -334,34 +434,56 @@ func (c *Client) try(ctx context.Context, path string, body []byte, onText, onRe
 	return readStreamProgress(resp.Body, onText, onReasoning, start)
 }
 
+// IsAuthError distinguishes an invalid credential from missing model discovery.
+func IsAuthError(err error) bool {
+	e, ok := errors.AsType[*apiError](err)
+	return ok && (e.status == http.StatusUnauthorized || e.status == http.StatusForbidden)
+}
+
 // ListModels queries the OpenAI-compatible GET /models endpoint and returns
 // sorted, unique model IDs.
 func (c *Client) ListModels(ctx context.Context) ([]string, error) {
+	ids, _, err := c.DiscoverModels(ctx)
+	return ids, err
+}
+
+// DiscoverModels also reads optional context metadata from compatible providers.
+func (c *Client) DiscoverModels(ctx context.Context) ([]string, map[string]int, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(c.BaseURL, "/")+"/models", nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	resp, err := c.do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	var payload struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID               string          `json:"id"`
+			ContextLength    json.RawMessage `json:"context_length"`
+			MaxContextLength json.RawMessage `json:"max_context_length"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&payload); err != nil {
+		return nil, nil, err
 	}
+	windows := map[string]int{}
 	ids := make([]string, 0, len(payload.Data))
 	for _, m := range payload.Data {
 		if id := strings.TrimSpace(m.ID); id != "" {
 			ids = append(ids, id)
+			for _, raw := range []json.RawMessage{m.ContextLength, m.MaxContextLength} {
+				var n int
+				if json.Unmarshal(raw, &n) == nil && n > 0 && n <= 1<<30 {
+					windows[id] = n
+					break
+				}
+			}
 		}
 	}
 	slices.Sort(ids)
-	return slices.Compact(ids), nil
+	return slices.Compact(ids), windows, nil
 }
 
 // parseRetryAfter accepts both forms of the header: seconds or an HTTP date.

@@ -141,6 +141,9 @@ func TestDefaultCodingTurn(t *testing.T) {
 			t.Setenv("THEENGINE_HOME", t.TempDir())
 			cwd := t.TempDir()
 			t.Chdir(cwd)
+			if err := os.WriteFile("Makefile", []byte("test:\n\t@grep -qx after state.txt && echo checked\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			client := llmtest.Server(t, func(n int, req llm.ChatRequest) string {
 				var names []string
 				for _, def := range req.Tools {
@@ -160,6 +163,7 @@ func TestDefaultCodingTurn(t *testing.T) {
 						"read", "bash", "edit", "write", "glob", "grep", "web_fetch", "task",
 					}
 				}
+				want = append(want, "list_agents", "message_history", "agent_status", "wait_agent", "send_message", "broadcast_message", "handoff", "task_board", "run_board")
 				if !slices.Equal(names, want) {
 					t.Errorf("offered tools = %v", names)
 				}
@@ -167,7 +171,7 @@ func TestDefaultCodingTurn(t *testing.T) {
 					return llmtest.SSE(
 						llmtest.ToolDelta(0, "w", "write", `{"path":"state.txt","content":"before"}`),
 						llmtest.ToolDelta(1, "e", "edit", `{"path":"state.txt","old_string":"before","new_string":"after"}`),
-						llmtest.ToolDelta(2, "b", "bash", `{"command":"echo checked"}`),
+						llmtest.ToolDelta(2, "b", "bash", `{"command":"make test"}`),
 						llmtest.ToolDelta(3, "r", "read", `{"path":"state.txt"}`),
 					)
 				}

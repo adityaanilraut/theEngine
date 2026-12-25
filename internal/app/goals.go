@@ -142,7 +142,7 @@ func (app *App) goalCommand(arg string) {
 	g := app.goal.Snapshot()
 	app.ui.Log(g.String())
 	if run {
-		if err := app.turn("Pursue this goal: "+g.Objective, false); err != nil {
+		if err := app.turn("Pursue this goal: "+g.Objective, "", false); err != nil {
 			app.showError(err)
 		}
 	}

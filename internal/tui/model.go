@@ -74,6 +74,7 @@ type model struct {
 	toolHistory     []agent.ToolActivity
 	changed, failed bool
 	reasoning       string
+	field           *setupField
 	picker          *picker
 	details         *detailPage
 	agents          agentPanel
@@ -226,6 +227,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeTools = nil
 	case reasoningMsg:
 		m.reasoning = string(msg)
+	case fieldMsg:
+		m.field = &setupField{fieldMsg: msg}
 	case pickSessionMsg:
 		title := msg.title
 		if title == "" {
@@ -242,6 +245,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.emit(event{kind: evInterrupt})
 	case tea.PasteMsg:
 		switch {
+		case m.field != nil:
+			m.field.ed.insert(strings.TrimSpace(msg.Content))
 		case len(m.asks) > 0 && (m.approval.feedback || m.asks[0].request.Question != ""):
 			m.approval.editor.insert(msg.Content)
 		case len(m.asks) == 0 && m.details != nil && m.details.editing:
@@ -279,6 +284,10 @@ func (m *model) startSpinner() tea.Cmd {
 }
 
 func (m *model) key(msg tea.KeyPressMsg) tea.Cmd {
+	if m.field != nil {
+		m.fieldKey(msg)
+		return nil
+	}
 	if len(m.asks) > 0 {
 		m.approvalKey(msg)
 		return nil
@@ -364,8 +373,12 @@ func (m *model) key(msg tea.KeyPressMsg) tea.Cmd {
 			if !m.operating() && !strings.HasPrefix(strings.TrimSpace(line), "/diff") {
 				m.changed, m.failed = false, false
 			}
-			ed.take()
-			saveHistory(m.historyPath, ed.history)
+			if strings.HasPrefix(strings.TrimSpace(line), "/memory ") {
+				ed.reset()
+			} else {
+				ed.take()
+				saveHistory(m.historyPath, ed.history)
+			}
 		}
 	case "alt+enter", "ctrl+j", "shift+enter":
 		ed.insert("\n")
@@ -705,6 +718,9 @@ func (m *model) idleHints(width int) string {
 func (m *model) View() tea.View {
 	if m.quitting {
 		return tea.NewView("")
+	}
+	if m.field != nil {
+		return m.fieldView()
 	}
 	if len(m.asks) > 0 {
 		return m.approvalView()

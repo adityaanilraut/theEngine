@@ -43,10 +43,23 @@ type Message struct {
 	ToolCallID       string
 	FinishReason     string
 
+	// In-memory context for this input. The agent renders it only on a
+	// request copy, keeping user text and saved conversations unchanged.
+	ProjectHint string `json:"-"`
+
 	// Preserve ordered Responses items (including encrypted reasoning) for
 	// in-memory tool continuations only. Keep sessions and Chat JSON portable.
 	responseModel string
 	responseItems []json.RawMessage
+}
+
+// ClearResponseItems prevents replay of provider-specific encrypted state
+// when switching accounts, including accounts sharing a model ID.
+func ClearResponseItems(messages []Message) {
+	for i := range messages {
+		messages[i].responseItems = nil
+		messages[i].responseModel = ""
+	}
 }
 
 type contentPart struct {
@@ -208,7 +221,7 @@ type Usage struct {
 	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
 	PromptCacheHitTokens    int                      `json:"prompt_cache_hit_tokens,omitempty"`
 	// Cost is the provider-reported USD cost when supplied (e.g. OpenRouter).
-	Cost float64 `json:"cost,omitempty"`
+	Cost *float64 `json:"cost,omitempty"`
 }
 
 // CachedTokens returns the number of prompt tokens served from cache,
